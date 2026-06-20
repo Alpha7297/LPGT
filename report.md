@@ -27,6 +27,8 @@ $$
 
 - Student：PIC grid solver，不使用 IDP；
 - Teacher：APIC + IDP；
+- Student 的二维速度保存在网格中心，不使用 staggered grid；
+- Teacher APIC 保留原有 staggered grid；
 - 边界：二维周期边界；
 - 第一版不引入 $C_p$ 或 LSTM hidden state；
 - 所有网络每一步重新根据当前粒子/网格状态预测 correction。
@@ -58,7 +60,8 @@ $$
 网络的任务是利用：
 
 - 粒子位于 cell 内的亚网格位置；
-- PIC round-trip residual；
+- P2G→G2P 的粒子 round-trip residual；
+- G2P→P2G 的网格 round-trip residual；
 - 局部速度梯度；
 - 局部密度误差；
 - 周围粒子与网格状态；
@@ -72,17 +75,15 @@ $$
 ```text
 Current particles (x_p^n,v_p^n)
         │
-        ├── Diagnostic standard PIC round-trip
+        ├── Diagnostic P2G→G2P round-trip
         │       └── particle feature s_p^n
         │
-        ├── Particle encoder
-        │       └── particle latent z_p
-        │
-        ├── latent splat to grid
-        │       └── z_g
-        │
-        ├── Pre-grid CNN + P2G head
-        │       └── A_p^n
+        ├── P2G branch
+        │       ├── ParticleEncoder:s_p^n → z_p
+        │       ├── scatter:z_p → z_g
+        │       ├── ParticleCNN:z_g → h_g^P
+        │       ├── gather:h_g^P → h_p^P
+        │       └── P2GParticleDecoder:[z_p,h_p^P] → A_p^n∈R^{2×2}
         │
         ├── Learned P2G
         │       └── u_g^n
@@ -90,22 +91,38 @@ Current particles (x_p^n,v_p^n)
         ├── Original PIC grid solver
         │       └── u_g^{n+1}
         │
-        ├── Post-grid CNN + G2P head
-        │       └── δv_p^{n+1}
+        ├── Diagnostic G2P→P2G round-trip
+        │       └── grid residual e_g^{n+1}
+        │
+        ├── G2P branch
+        │       ├── GridEncoder:grid feature t_g^{n+1} → y_g
+        │       ├── GridCNN:y_g → h_g^G
+        │       └── GridDecoder:h_g^G → (δu_g^{n+1},B_g^{n+1})∈R^2×R^{2×2}
         │
         └── Learned G2P
+                ├── scatter:u_g^{n+1}+δu_g^{n+1}+B_g^{n+1}(x_p-x_g) → v_{p,grid}^{n+1}
+                ├── G2PParticleDecoder:[v_{p,grid}^{n+1},z_p] → δv_p^{n+1}
+                ├── remove mean δv_p^{n+1}
                 └── (x_p^{n+1},v_p^{n+1})
 ```
 
-其中 P2G 和 G2P 都使用网络，但输入和输出不同。
+其中：
+
+- `ParticleCNN` 服务于 P2G 分支，在粒子 latent scatter 后建模粒子邻域关系；
+- `GridCNN` 服务于 G2P 分支，在网格特征编码后建模网格邻域关系；
+- 两个 CNN 的输入语义、输出目标和参数均不同，不能共享 backbone 或任何参数。
+- P2G 和 G2P 使用两个不同的 Particle decoder，二者也不共享参数。
 
 ------
 
-## 4. Step 0：诊断性 PIC round-trip
+## 4. 两类诊断性 PIC round-trip
 
-这一步只用于构造网络输入，不推进时间，不计算力，不做压力求解，不更新粒子位置。
+两类 round-trip 都只用于构造网络输入，不推进粒子位置，不读取 teacher 状态。
 
-### 4.1 标准 PIC P2G
+- P2G→G2P round-trip 在 learned P2G 前执行，用于构造粒子特征；
+- G2P→P2G round-trip 在 grid solver 后执行，用于构造网格特征。
+
+### 4.1 中心网格 PIC P2G
 
 $$
 m_g^n=\sum_p w_{gp}m_p
@@ -120,7 +137,7 @@ m_g^n+\varepsilon
 }
 $$
 
-其中 $\hat u_g^n$ 是普通 PIC P2G 得到的网格速度。
+其中 $\hat u_g^n\in\mathbb R^2$ 是普通 PIC P2G 得到的网格中心速度。Student 的两个速度分量使用同一组中心权重，不构造面心速度。
 
 ### 4.2 立即标准 PIC G2P
 
@@ -135,7 +152,7 @@ $$
 e_p^n=v_p^n-\bar u_p^n
 $$
 
-### 4.3 局部网格量
+### 4.3 粒子局部网格量
 
 $$
 \nabla u_p^n=
@@ -160,6 +177,34 @@ r_p=
 \in
 \left[-\frac12,\frac12\right)^2
 $$
+
+### 4.4 G2P→P2G 网格 round-trip
+
+对 grid solver 输出的速度 $u_g^{n+1}$，先做一次不推进位置的标准 PIC G2P：
+
+$$
+v_{p,\mathrm{rt}}^{n+1}=
+\sum_gw_{gp}u_g^{n+1}
+$$
+
+再立即将该粒子速度用标准 PIC P2G scatter 回网格：
+
+$$
+\bar u_{g,\mathrm{rt}}^{n+1}=
+\frac{
+\sum_pw_{gp}m_pv_{p,\mathrm{rt}}^{n+1}
+}{
+m_g^n+\varepsilon
+}
+$$
+
+定义网格 round-trip residual：
+
+$$
+e_g^{n+1}=u_g^{n+1}-\bar u_{g,\mathrm{rt}}^{n+1}
+$$
+
+$e_g^{n+1}$ 表示网格速度经过 G2P→P2G 往返后被粒子采样与重新混合所丢失的局部结构。
 
 ------
 
@@ -203,12 +248,12 @@ $$
 
 ------
 
-## 6. Shared Particle Encoder
+## 6. Particle Encoder
 
-对每个粒子使用共享 MLP：
+对每个粒子使用同一个逐粒子 MLP：
 
 $$
-z_p=E_\theta(s_p)
+z_p=E_{\mathrm P}(s_p)
 $$
 
 推荐第一版：
@@ -229,9 +274,9 @@ $z_p$ 表示网络从当前粒子状态中提取出的局部 unresolved informat
 
 ------
 
-## 7. Latent P2G
+## 7. Particle Latent Scatter
 
-将 particle latent 按普通 P2G 核 splat 到网格：
+将 particle latent 按普通 P2G 核 scatter 到网格：
 
 $$
 z_g=
@@ -245,69 +290,58 @@ $$
 这里：
 
 - $z_g$ 不是物理速度或动量；
-- 它只是给 grid CNN 的粒子信息表示；
-- 它让 CNN 不仅看见 Eulerian 网格量，也看见"邻域粒子丢失了什么"。
+- 它是 `ParticleCNN` 的输入；
+- 它将不规则粒子上的 latent 转换为规则网格特征，使周期 CNN 能处理粒子邻域信息。
 
 ------
 
 ## 8. Learned P2G
 
-### 8.1 P2G 网络输入
+P2G 分支严格按照以下顺序执行：
 
-先构造 P2G 前的网格输入：
+```text
+particle feature s_p
+→ ParticleEncoder
+→ particle latent z_p
+→ scatter to grid
+→ z_g
+→ ParticleCNN
+→ grid context h_g^P
+→ gather to particles
+→ particle context h_p^P
+→ P2GParticleDecoder
+→ particle affine matrix A_p
+```
 
-$$
-q_g^{\mathrm{pre}}=
-\left[
-\frac{\hat u_g^n}{u_0},\;
-\frac{\rho_g^n-\rho_0}{\rho_0},\;
-\frac{m_g^n}{\rho_0\Delta x^2},\;
-z_g
-\right]
-$$
+### 8.1 Particle CNN
 
-通道数为：
-
-$$
-2+1+1+16=20
-$$
-
-通过周期卷积 CNN：
+`ParticleCNN` 只处理由粒子 latent scatter 得到的 $z_g$：
 
 $$
-c_g^{\mathrm{pre}}=
-G_{\mathrm{pre}}
-\left(
-q_g^{\mathrm{pre}}
-\right)
+h_g^{\mathrm P}=\mathcal C_{\mathrm P}(z_g)
 $$
 
-然后 gather 回粒子：
+其中 $\mathcal C_{\mathrm P}$ 是带 circular padding 的周期 CNN。它的职责是让一个粒子的编码信息与周围粒子的编码信息在规则网格上交互。
+
+将 CNN 输出 gather 回粒子：
 
 $$
-c_p^{\mathrm{pre}}=
-\sum_gw_{gp}c_g^{\mathrm{pre}}
+h_p^{\mathrm P}=\sum_gw_{gp}h_g^{\mathrm P}
 $$
 
-### 8.2 P2G head 输出
+### 8.2 P2G Particle Decoder
 
-P2G head 输入：
-
-$$
-[s_p^n,c_p^{\mathrm{pre}}]
-$$
-
-输出每个粒子的一个 $2\times2$ 矩阵：
+`P2GParticleDecoder` 结合粒子自身 latent 和邻域 context：
 
 $$
 \widetilde A_p^n=
-H_{\mathrm{P2G}}
+D_{\mathrm P}
 \left(
-s_p^n,c_p^{\mathrm{pre}}
+[z_p,h_p^{\mathrm P}]
 \right)
 $$
 
-经过尺度限制：
+输出 reshape 为粒子附近的 $2\times2$ 仿射矩阵，并限制尺度：
 
 $$
 A_p^n=
@@ -323,7 +357,7 @@ $A_p$ 与 APIC 的 affine matrix 形式相似，但：
 - 不作为显式 persistent state 保存；
 - 每个时间步重新由当前 PIC residual 预测。
 
-### 8.3 Learned P2G 公式
+### 8.3 P2G Transfer
 
 实际进入 grid solver 的动量：
 
@@ -343,6 +377,8 @@ $$
 u_g^n=
 \frac{q_g^n}{m_g^n+\varepsilon}
 $$
+
+$u_g^n\in\mathbb R^2$ 直接保存在 $x_g$ 对应的网格中心；learned-PIC 不为两个速度分量建立 staggered face。
 
 由于：
 
@@ -369,6 +405,7 @@ $$
 Student 中：
 
 - 不使用 IDP；
+- 使用网格中心二维速度，不使用 staggered grid；
 - 保留 PIC 求解器的基础力、边界、投影等操作；
 - 不读取 teacher 的压力或速度；
 - 不让网络直接替代网格 PDE 更新。
@@ -381,111 +418,140 @@ $$
 
 用于生成监督目标与最终评估 reference。
 
+Teacher 的 APIC 可以继续使用 staggered grid。训练时若需要比较 student 与 teacher 的网格速度，应先把 teacher 的两个面心速度插值到网格中心，再计算同位置损失。
+
 ------
 
 ## 10. Learned G2P
 
-### 10.1 标准 PIC G2P baseline
+G2P 分支严格按照以下顺序执行：
 
-先做普通速度插值：
+```text
+grid density error + grid velocity + z_g + G2P→P2G round-trip residual
+→ GridEncoder
+→ grid latent y_g
+→ GridCNN
+→ grid context h_g^G
+→ GridDecoder
+→ grid delta velocity δu_g + grid affine matrix B_g
+→ scatter both terms to particles
+→ new grid-scattered velocity v_{p,grid}
+→ G2PParticleDecoder:[v_{p,grid},z_p]
+→ bounded particle delta velocity δv_p
+→ remove mean δv_p
+```
 
-$$
-v_{p,\mathrm{PIC}}^{n+1}=
-\sum_gw_{gp}u_g^{n+1}
-$$
+### 10.1 Grid Encoder 输入
 
-并计算局部 post-grid 信息：
-
-$$
-\nabla u_p^{n+1}=
-\sum_gw_{gp}\nabla u_g^{n+1}
-$$
-
-$$
-\rho_p^{n+1}=
-\sum_gw_{gp}\rho_g^{n+1}
-$$
-
-定义网格速度变化：
+GridEncoder 的输入定义为：
 
 $$
-\Delta \bar u_p^n= v_{p,\mathrm{PIC}}^{n+1} - \bar u_p^n
-$$
-
-它描述当前步网格演化给粒子带来的局部速度变化。
-
-### 10.2 G2P 网络输入
-
-构造 post-grid CNN 输入：
-
-$$
-q_g^{\mathrm{post}}=
+t_g^{n+1}=
 \left[
+\frac{\rho_g^n-\rho_0}{\rho_0},\;
 \frac{u_g^{n+1}}{u_0},\;
-\frac{u_g^{n+1}-\hat u_g^n}{u_0},\;
-\frac{\rho_g^{n+1}-\rho_0}{\rho_0},\;
-z_g
+z_g,\;
+\frac{e_g^{n+1}}{u_0}
 \right]
 $$
 
-通过周期 CNN：
+四部分分别是：
+
+1. 网格密度误差；
+2. grid solver 输出的网格速度；
+3. P2G 阶段由粒子 latent scatter 得到的 $z_g$；
+4. G2P→P2G round-trip 返回的网格速度误差 $e_g^{n+1}$。
+
+当 $z_g\in\mathbb R^{16}$ 时，输入通道数为：
 
 $$
-c_g^{\mathrm{post}}=
-G_{\mathrm{post}}
-\left(
-q_g^{\mathrm{post}}
-\right)
+1+2+16+2=21
 $$
 
-再 gather 到粒子：
+GridEncoder 对每个网格点做逐点编码：
 
 $$
-c_p^{\mathrm{post}}=
-\sum_gw_{gp}c_g^{\mathrm{post}}
+y_g=E_{\mathrm G}(t_g^{n+1})
 $$
 
-G2P head 的 particle 输入为：
+GridEncoder 只负责融合当前网格点的不同物理量，不负责空间邻域传播。
+
+### 10.2 Grid CNN
+
+GridCNN 在规则周期网格上处理 $y_g$：
 
 $$
-g_p^n=
+h_g^{\mathrm G}=\mathcal C_{\mathrm G}(y_g)
+$$
+
+它负责结合周围网格点的密度、速度、粒子 latent 和 round-trip residual。
+
+### 10.3 Grid Decoder
+
+GridDecoder 在每个网格点输出 6 维：二维网格速度修正和一个 $2\times2$ 仿射矩阵：
+
+$$
 \left[
-r_p,\;
-\frac{v_{p,\mathrm{PIC}}^{n+1}-\bar u_p^n}{u_0},\;
-\frac{\Delta x}{u_0}\nabla u_p^{n+1},\;
-\frac{\rho_p^{n+1}-\rho_0}{\rho_0},\;
-c_p^{\mathrm{post}}
+\widetilde{\delta u}_g^{n+1},
+\widetilde B_g^{n+1}
+\right]
+=D_{\mathrm G}(h_g^{\mathrm G})
+$$
+
+经过尺度限制：
+
+$$
+\delta u_g^{n+1}=
+u_0\alpha_u
+\tanh(\widetilde{\delta u}_g^{n+1})
+$$
+
+$$
+B_g^{n+1}=
+\frac{u_0}{\Delta x}
+\alpha_B
+\tanh(\widetilde B_g^{n+1})
+$$
+
+其中 $\delta u_g^{n+1}$ 修正网格中心的平移速度，$B_g^{n+1}$ 描述网格点附近用于 G2P 的局部仿射速度结构。二者都不作为 persistent state 保存。
+
+### 10.4 Grid-to-Particle Scatter
+
+GridDecoder 输出的 $\delta u_g$ 和 $B_g$ 同时 scatter 到粒子：
+
+$$
+v_{p,\mathrm{grid}}^{n+1}=
+\sum_gw_{gp}
+\left[
+u_g^{n+1}
++\delta u_g^{n+1}
++B_g^{n+1}(x_p^n-x_g)
 \right]
 $$
 
-其中不直接输入绝对速度，而使用相对速度变化。
-
-### 10.3 G2P head 输出
+随后使用第二个、独立的 Particle decoder。它读取新得到的 grid-scattered velocity 和 P2G 阶段保留的 particle latent：
 
 $$
 \widetilde{\delta v}_p^{n+1}=
-H_{\mathrm{G2P}}
+D_{\mathrm{P,G2P}}
 \left(
-g_p^n
+[v_{p,\mathrm{grid}}^{n+1},z_p]
 \right)
 $$
 
-限制幅度：
+输出通过 `tanh` 和系数 $\alpha_v$ 限幅：
 
 $$
 \delta v_p^{n+1}=
 u_0\alpha_v
-\tanh
-\left(
-\widetilde{\delta v}_p^{n+1}
-\right)
+\tanh(\widetilde{\delta v}_p^{n+1})
 $$
 
-其中 $\alpha_v$ 初始可取 $0.05$。
+P2G 的 `P2GParticleDecoder` 与这里的 `G2PParticleDecoder` 是两个独立网络，不共享权重。
 
 ------
 
-## 11. G2P 动量约束
+## 11. G2P Correction 与动量约束
 
 直接修正粒子速度会注入额外总动量，因此先移除质量加权均值：
 
@@ -504,7 +570,7 @@ $$
 
 $$
 v_p^{n+1}=
-v_{p,\mathrm{PIC}}^{n+1}
+v_{p,\mathrm{grid}}^{n+1}
 +
 \delta v_p^{n+1}
 $$
@@ -523,36 +589,32 @@ $$
 
 ## 12. 网络结构
 
-### 12.1 P2G / G2P CNN
-
-两个 CNN 使用 circular padding，不使用 pooling、stride 或 U-Net。
+### 12.1 Particle Encoder
 
 ```text
-CircularConv(in_channels,32,3)
-SiLU
-ResidualBlock(32)
-ResidualBlock(32)
-ResidualBlock(32)
-ResidualBlock(32)
-CircularConv(32,context_dim,3)
+ParticleEncoder:
+9 → 32 → 32 → 16
+activation:SiLU
 ```
 
-其中：
+输出每个粒子的 $z_p\in\mathbb R^{16}$。
 
-- `context_dim=16`；
-- 所有卷积 `padding_mode="circular"`；
-- 不使用 BatchNorm；
-- 最后一层初始化为较小权重。
-
-可以先使用独立的 `G_pre` 与 `G_post`。
-
-后续若证明二者学习到的空间特征接近，再尝试共享 CNN backbone。
-
-### 12.2 P2G head
+### 12.2 Particle CNN
 
 ```text
-Input:[s_p,c_p_pre]
-Linear → 32 → 32 → 4
+CircularConv(16,32,3)
+SiLU
+ResidualBlock(32) × 4
+CircularConv(32,16,3)
+```
+
+ParticleCNN 的输入是 scatter 后的 $z_g$，输出 $h_g^{\mathrm P}\in\mathbb R^{16}$。
+
+### 12.3 P2G Particle Decoder
+
+```text
+Input:[z_p,h_p^P]
+Linear 32 → 32 → 32 → 4
 activation:SiLU
 ```
 
@@ -562,19 +624,59 @@ $$
 A_p\in\mathbb R^{2\times2}
 $$
 
-### 12.3 G2P head
+该 decoder 只用于 P2G。
+
+### 12.4 Grid Encoder
+
+GridEncoder 是逐网格点的 pointwise encoder：
 
 ```text
-Input:g_p
-Linear → 32 → 32 → 2
+GridEncoder:
+21 → 32 → 16
 activation:SiLU
 ```
 
-输出：
+输入的 21 个通道必须包含密度误差、网格速度、$z_g$ 和网格 round-trip residual。
+
+### 12.5 Grid CNN
+
+两个 CNN 使用 circular padding，不使用 pooling、stride 或 U-Net。
+
+```text
+CircularConv(16,32,3)
+SiLU
+ResidualBlock(32) × 4
+CircularConv(32,16,3)
+```
+
+GridCNN 的输入是 GridEncoder 输出的 $y_g$，输出 $h_g^{\mathrm G}\in\mathbb R^{16}$。
+
+### 12.6 Grid Decoder
+
+```text
+Input:h_g^G
+PointwiseLinear 16 → 32 → 32 → 6
+activation:SiLU
+```
+
+其中最后一层为 6 维，即：
 
 $$
-\delta v_p\in\mathbb R^2
+(\delta u_g,B_g)\in\mathbb R^2\times\mathbb R^{2\times2}
 $$
+
+ParticleCNN 与 GridCNN 即使采用相同的层数和通道数，也必须使用完全独立的参数。二者不能共享 backbone、ResidualBlock 或输出层。
+
+### 12.7 G2P Particle Decoder
+
+```text
+Input:[v_{p,grid},z_p]
+Linear 18 → 32 → 32 → 2
+activation:SiLU
+output:tanh(raw) × u0 × alpha_v
+```
+
+输出粒子上的 $\delta v_p\in\mathbb R^2$。该 decoder 只用于 G2P，与 `P2GParticleDecoder` 完全独立。
 
 ------
 
@@ -606,18 +708,18 @@ $$
 \delta v_p=0
 $$
 
-目标使用同网格 APIC、无 IDP 的 P2G 输出：
+目标使用 APIC、无 IDP 的 P2G 输出。由于 APIC teacher 使用 staggered grid，先将其面心速度插值到 student 的网格中心：
 
 $$
 \mathcal L_{\mathrm{P2G}}=
-\left\| u_{g,\mathrm{learned\ P2G}} - u_{g,\mathrm{APIC\ P2G}} \right\|_2^2
+\left\| u_{g,\mathrm{learned\ P2G}} - \mathcal I_{\mathrm{center}}(u_{g,\mathrm{APIC\ P2G}}) \right\|_2^2
 $$
 
-目的：验证 P2G head 是否真的恢复了 APIC transfer 中的一阶局部动量信息。
+目的：验证 ParticleEncoder、ParticleCNN 和 P2GParticleDecoder 是否真的恢复了 APIC transfer 中的一阶局部动量信息。
 
 ### Stage B：训练 G2P
 
-冻结或低学习率更新 P2G head。
+冻结或低学习率更新整个 P2G 分支。
 
 使用 P2G 输出后的 student grid state，训练 G2P 对齐 teacher 的下一步粒子速度：
 
@@ -626,11 +728,11 @@ $$
 \frac1{N_p} \sum_p \left\| v_{p,S}^{n+1} - v_{p,T}^{n+1} \right\|_2^2
 $$
 
-目的：确认 G2P head 不是单纯抵消 P2G 的错误。
+目的：确认 GridEncoder、GridCNN、GridDecoder 和 G2PParticleDecoder 不是单纯抵消 P2G 的错误。
 
 ### Stage C：联合 one-step 训练
 
-P2G、G2P、encoder、CNN 全部训练：
+ParticleEncoder、ParticleCNN、P2GParticleDecoder、GridEncoder、GridCNN、GridDecoder 和 G2PParticleDecoder 全部训练：
 
 $$
 \mathcal L_{\mathrm{one-step}}=
@@ -730,12 +832,18 @@ $$
 
 | 消融                        | 目的                                  |
 | --------------------------- | ------------------------------------- |
-| 去掉 $v_p-\bar u_p$         | 验证 PIC round-trip residual 是否关键 |
-| 去掉 $r_p$                  | 验证 cell 内子网格位置是否关键        |
-| 去掉 $\nabla u_p$           | 验证局部一阶流场结构是否关键          |
-| 去掉 density feature        | 验证粒子覆盖/密度信息是否关键         |
-| 不用 CNN，只用 particle MLP | 验证邻域网格上下文是否必要            |
-| 不做动量约束                | 检查网络是否依赖非物理总动量漂移      |
+| 去掉 $v_p-\bar u_p$             | 验证粒子 P2G→G2P residual 是否关键        |
+| 去掉 $e_g$                      | 验证网格 G2P→P2G residual 是否关键        |
+| 去掉 $r_p$                      | 验证 cell 内子网格位置是否关键            |
+| 去掉 $\nabla u_p$               | 验证局部一阶流场结构是否关键              |
+| GridEncoder 去掉 density error  | 验证网格密度信息是否关键                  |
+| GridEncoder 去掉 $z_g$          | 验证 G2P 是否需要复用 P2G 粒子 latent     |
+| 去掉 ParticleCNN                | 验证 P2G 分支的粒子邻域上下文是否必要     |
+| 去掉 GridCNN                    | 验证 G2P 分支的网格邻域上下文是否必要     |
+| GridDecoder 去掉 $\delta u_g$    | 验证网格平移速度修正是否必要              |
+| GridDecoder 去掉 $B_g$           | 验证网格局部仿射项是否必要                |
+| 去掉 G2PParticleDecoder          | 验证粒子级 $\delta v_p$ 是否必要          |
+| 不做动量约束                    | 检查网络是否依赖非物理总动量漂移          |
 
 ------
 
@@ -761,13 +869,23 @@ Teacher 是 `APIC + IDP`，但 student 没有 IDP。
 Domain:periodic 2D
 Student:PIC + learned P2G/G2P
 Teacher:APIC + IDP
+Student grid velocity:cell-centered 2D vector
+Teacher grid velocity:staggered APIC
 
 Particle feature dimension:9
 Particle latent dimension:16
-CNN channels:32
-CNN residual blocks:4
-P2G output:2×2 affine-like matrix A_p
-G2P output:2D velocity residual δv_p
+ParticleCNN channels:32
+ParticleCNN residual blocks:4
+P2GParticleDecoder output:2×2 affine matrix A_p
+GridEncoder input dimension:21
+Grid latent dimension:16
+GridCNN channels:32
+GridCNN residual blocks:4
+GridDecoder output:2D delta velocity δu_g + 2×2 affine matrix B_g
+G2PParticleDecoder input:[v_{p,grid},z_p]
+G2PParticleDecoder output:bounded 2D delta velocity δv_p
+P2GParticleDecoder and G2PParticleDecoder:independent parameters,no sharing
+ParticleCNN and GridCNN:independent parameters,no sharing
 
 Training:
 1. P2G pretrain
@@ -778,4 +896,4 @@ Training:
 
 第一版的核心验证问题是：
 
-> 仅使用当前 PIC 粒子状态、PIC round-trip residual 与局部网格上下文，learned P2G/G2P 是否能显著减少 PIC 相对 APIC 的数值耗散，并在多步 rollout 中保持稳定。
+> 通过独立的粒子分支和网格分支，同时利用 P2G→G2P 粒子 residual 与 G2P→P2G 网格 residual，learned affine P2G/G2P 是否能显著减少 PIC 相对 APIC 的数值耗散，并在多步 rollout 中保持稳定。
