@@ -9,8 +9,9 @@ def raw_grid_momentum_correction(
     raw_velocity:wp.array2d(dtype=float),
     grid_mass:wp.array(dtype=float),
     raw_correction:wp.array2d(dtype=float),
-    total_correction:wp.array(dtype=float),
+    total_correction:wp.array2d(dtype=float),
     velocity_scale:float,
+    grids_per_sample:int,
     num_grids:int,
 ):
     grid=wp.tid()
@@ -19,14 +20,15 @@ def raw_grid_momentum_correction(
         correction_y=grid_mass[grid]*velocity_scale*wp.tanh(raw_velocity[grid,1])
         raw_correction[grid,0]=correction_x
         raw_correction[grid,1]=correction_y
-        wp.atomic_add(total_correction,0,correction_x)
-        wp.atomic_add(total_correction,1,correction_y)
+        batch=grid//grids_per_sample
+        wp.atomic_add(total_correction,batch,0,correction_x)
+        wp.atomic_add(total_correction,batch,1,correction_y)
 
 
 @wp.kernel
 def project_grid_momentum_correction(
     raw_correction:wp.array2d(dtype=float),
-    total_correction:wp.array(dtype=float),
+    total_correction:wp.array2d(dtype=float),
     grid_mass:wp.array(dtype=float),
     pic_momentum:wp.array2d(dtype=float),
     correction:wp.array2d(dtype=float),
@@ -34,13 +36,15 @@ def project_grid_momentum_correction(
     grid_velocity:wp.array2d(dtype=float),
     total_mass:float,
     mass_eps:float,
+    grids_per_sample:int,
     num_grids:int,
 ):
     grid=wp.tid()
     if grid<num_grids:
+        batch=grid//grids_per_sample
         mass_fraction=grid_mass[grid]/(total_mass+mass_eps)
-        correction_x=raw_correction[grid,0]-mass_fraction*total_correction[0]
-        correction_y=raw_correction[grid,1]-mass_fraction*total_correction[1]
+        correction_x=raw_correction[grid,0]-mass_fraction*total_correction[batch,0]
+        correction_y=raw_correction[grid,1]-mass_fraction*total_correction[batch,1]
         momentum_x=pic_momentum[grid,0]+correction_x
         momentum_y=pic_momentum[grid,1]+correction_y
         correction[grid,0]=correction_x
@@ -57,15 +61,18 @@ def grid_correction_regularizer(
     correction:wp.array2d(dtype=float),
     regularizer:wp.array(dtype=float),
     momentum_scale:float,
+    grids_per_sample:int,
     num_grids:int,
 ):
     grid=wp.tid()
     if grid<num_grids:
         correction_x=correction[grid,0]/momentum_scale
         correction_y=correction[grid,1]/momentum_scale
+        batch=grid//grids_per_sample
         wp.atomic_add(
-            regularizer,0,
-            (correction_x*correction_x+correction_y*correction_y)/float(num_grids),
+            regularizer,batch,
+            (correction_x*correction_x+correction_y*correction_y)
+            /float(grids_per_sample),
         )
 
 
@@ -92,7 +99,10 @@ class Model2:
             (context.num_grids,2),dtype=float,device=self.device,requires_grad=True
         )
         total_correction=wp.zeros(
-            2,dtype=float,device=self.device,requires_grad=True
+            (context.batch_size,2),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
         )
         correction=wp.empty(
             (context.num_grids,2),dtype=float,device=self.device,requires_grad=True
@@ -103,7 +113,9 @@ class Model2:
         grid_velocity=wp.empty(
             (context.num_grids,2),dtype=float,device=self.device,requires_grad=True
         )
-        regularizer=wp.zeros(1,dtype=float,device=self.device,requires_grad=True)
+        regularizer=wp.zeros(
+            context.batch_size,dtype=float,device=self.device,requires_grad=True
+        )
         wp.launch(
             raw_grid_momentum_correction,
             dim=context.num_grids,
@@ -113,6 +125,7 @@ class Model2:
                 raw_correction,
                 total_correction,
                 context.velocity_scale,
+                context.grids_per_sample,
                 context.num_grids,
             ],
             device=self.device,
@@ -130,6 +143,7 @@ class Model2:
                 grid_velocity,
                 context.total_mass,
                 context.mass_eps,
+                context.grids_per_sample,
                 context.num_grids,
             ],
             device=self.device,
@@ -141,6 +155,7 @@ class Model2:
                 correction,
                 regularizer,
                 context.momentum_scale,
+                context.grids_per_sample,
                 context.num_grids,
             ],
             device=self.device,

@@ -67,13 +67,16 @@ def compute_grid_indices(
     grid_size:float,
     grid_len:int,
     grid_hei:int,
+    particles_per_sample:int,
+    grids_per_sample:int,
     num_particles:int,
 ):
     particle=wp.tid()
     if particle<num_particles:
         x=wp.clamp(int(wp.floor(particle_pos[particle][0]/grid_size)),0,grid_len-1)
         y=wp.clamp(int(wp.floor(particle_pos[particle][1]/grid_size)),0,grid_hei-1)
-        grid_idx[particle]=y*grid_len+x
+        batch=particle//particles_per_sample
+        grid_idx[particle]=batch*grids_per_sample+y*grid_len+x
 
 
 @wp.kernel
@@ -91,21 +94,27 @@ def scatter_student_reference(
     grid_len:int,
     grid_hei:int,
     num_particles:int,
+    grids_per_sample:int,
     num_grids:int,
 ):
     particle=wp.tid()
     if particle<num_particles:
         cell=grid_idx[particle]
         if cell>=0 and cell<num_grids:
+            local_cell=cell%grids_per_sample
+            grid_base=cell-local_cell
             domain_x=grid_size*float(grid_len)
             domain_y=grid_size*float(grid_hei)
-            cell_x=cell%grid_len
-            cell_y=cell//grid_len
+            cell_x=local_cell%grid_len
+            cell_y=local_cell//grid_len
             for offset_x in range(-2,3):
                 for offset_y in range(-2,3):
-                    grid=kernels.grid_id(cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei)
+                    local_grid=kernels.grid_id(
+                        cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei
+                    )
+                    grid=grid_base+local_grid
                     displacement=kernels.periodic_diff(
-                        grid_pos[grid],particle_pos[particle],domain_x,domain_y
+                        grid_pos[local_grid],particle_pos[particle],domain_x,domain_y
                     )
                     normalized=displacement/grid_size
                     weight=(
@@ -159,16 +168,19 @@ def compute_centered_velocity_gradient(
     grid_size:float,
     grid_len:int,
     grid_hei:int,
+    grids_per_sample:int,
     num_grids:int,
 ):
     grid=wp.tid()
     if grid<num_grids:
-        x=grid%grid_len
-        y=grid//grid_len
-        left=kernels.grid_id(x-1,y,grid_len,grid_hei)
-        right=kernels.grid_id(x+1,y,grid_len,grid_hei)
-        down=kernels.grid_id(x,y-1,grid_len,grid_hei)
-        up=kernels.grid_id(x,y+1,grid_len,grid_hei)
+        local_grid=grid%grids_per_sample
+        grid_base=grid-local_grid
+        x=local_grid%grid_len
+        y=local_grid//grid_len
+        left=grid_base+kernels.grid_id(x-1,y,grid_len,grid_hei)
+        right=grid_base+kernels.grid_id(x+1,y,grid_len,grid_hei)
+        down=grid_base+kernels.grid_id(x,y-1,grid_len,grid_hei)
+        up=grid_base+kernels.grid_id(x,y+1,grid_len,grid_hei)
         scale=0.5/grid_size
         grid_gradient[grid]=wp.mat22(
             (grid_velocity[right,0]-grid_velocity[left,0])*scale,
@@ -192,6 +204,7 @@ def build_particle_features(
     grid_len:int,
     grid_hei:int,
     num_particles:int,
+    grids_per_sample:int,
     num_grids:int,
     rho0:float,
     velocity_scale:float,
@@ -201,19 +214,24 @@ def build_particle_features(
     if particle<num_particles:
         cell=grid_idx[particle]
         if cell>=0 and cell<num_grids:
+            local_cell=cell%grids_per_sample
+            grid_base=cell-local_cell
             domain_x=grid_size*float(grid_len)
             domain_y=grid_size*float(grid_hei)
-            cell_x=cell%grid_len
-            cell_y=cell//grid_len
+            cell_x=local_cell%grid_len
+            cell_y=local_cell//grid_len
             average_velocity=wp.vec2(0.0,0.0)
             average_gradient=wp.mat22(0.0,0.0,0.0,0.0)
             average_rho=0.0
             weight_sum=0.0
             for offset_x in range(-2,3):
                 for offset_y in range(-2,3):
-                    grid=kernels.grid_id(cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei)
+                    local_grid=kernels.grid_id(
+                        cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei
+                    )
+                    grid=grid_base+local_grid
                     displacement=kernels.periodic_diff(
-                        grid_pos[grid],particle_pos[particle],domain_x,domain_y
+                        grid_pos[local_grid],particle_pos[particle],domain_x,domain_y
                     )/grid_size
                     weight=(
                         kernels.interpolation_kernel(displacement[0])
@@ -230,7 +248,7 @@ def build_particle_features(
             average_gradient*=inverse_weight
             average_rho*=inverse_weight
             cell_offset=kernels.periodic_diff(
-                particle_pos[particle],grid_pos[cell],domain_x,domain_y
+                particle_pos[particle],grid_pos[local_cell],domain_x,domain_y
             )/grid_size
             residual=(particle_vel[particle]-average_velocity)/velocity_scale
             gradient_scale=grid_size/velocity_scale
@@ -243,6 +261,102 @@ def build_particle_features(
             particle_features[particle,6]=gradient_scale*average_gradient[1,0]
             particle_features[particle,7]=gradient_scale*average_gradient[1,1]
             particle_features[particle,8]=(average_rho-rho0)/rho0
+
+
+@wp.kernel
+def scatter_particle_latent_batch(
+    particle_pos:wp.array(dtype=wp.vec2),
+    particle_latent:wp.array2d(dtype=float),
+    grid_idx:wp.array(dtype=int),
+    grid_pos:wp.array(dtype=wp.vec2),
+    grid_latent_sum:wp.array2d(dtype=float),
+    grid_latent_weight:wp.array(dtype=float),
+    mass:float,
+    grid_size:float,
+    grid_len:int,
+    grid_hei:int,
+    num_particles:int,
+    grids_per_sample:int,
+    num_grids:int,
+    latent_dim:int,
+):
+    tid=wp.tid()
+    if tid<num_particles*latent_dim:
+        particle=tid//latent_dim
+        feature=tid%latent_dim
+        cell=grid_idx[particle]
+        if cell>=0 and cell<num_grids:
+            local_cell=cell%grids_per_sample
+            grid_base=cell-local_cell
+            domain_x=grid_size*float(grid_len)
+            domain_y=grid_size*float(grid_hei)
+            cell_x=local_cell%grid_len
+            cell_y=local_cell//grid_len
+            for offset_x in range(-2,3):
+                for offset_y in range(-2,3):
+                    local_grid=kernels.grid_id(
+                        cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei
+                    )
+                    grid=grid_base+local_grid
+                    distance=kernels.periodic_diff(
+                        grid_pos[local_grid],particle_pos[particle],domain_x,domain_y
+                    )/grid_size
+                    weight=(
+                        kernels.interpolation_kernel(distance[0])
+                        *kernels.interpolation_kernel(distance[1])
+                        *mass
+                    )
+                    wp.atomic_add(
+                        grid_latent_sum,grid,feature,
+                        weight*particle_latent[particle,feature],
+                    )
+                    if feature==0:
+                        wp.atomic_add(grid_latent_weight,grid,weight)
+
+
+@wp.kernel
+def gather_grid_context_batch(
+    particle_pos:wp.array(dtype=wp.vec2),
+    grid_context:wp.array2d(dtype=float),
+    grid_idx:wp.array(dtype=int),
+    grid_pos:wp.array(dtype=wp.vec2),
+    particle_context:wp.array2d(dtype=float),
+    grid_size:float,
+    grid_len:int,
+    grid_hei:int,
+    num_particles:int,
+    grids_per_sample:int,
+    num_grids:int,
+    context_dim:int,
+):
+    tid=wp.tid()
+    if tid<num_particles*context_dim:
+        particle=tid//context_dim
+        feature=tid%context_dim
+        cell=grid_idx[particle]
+        if cell>=0 and cell<num_grids:
+            local_cell=cell%grids_per_sample
+            grid_base=cell-local_cell
+            domain_x=grid_size*float(grid_len)
+            domain_y=grid_size*float(grid_hei)
+            cell_x=local_cell%grid_len
+            cell_y=local_cell//grid_len
+            value=0.0
+            for offset_x in range(-2,3):
+                for offset_y in range(-2,3):
+                    local_grid=kernels.grid_id(
+                        cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei
+                    )
+                    grid=grid_base+local_grid
+                    distance=kernels.periodic_diff(
+                        grid_pos[local_grid],particle_pos[particle],domain_x,domain_y
+                    )/grid_size
+                    weight=(
+                        kernels.interpolation_kernel(distance[0])
+                        *kernels.interpolation_kernel(distance[1])
+                    )
+                    value+=weight*grid_context[grid,feature]
+            particle_context[particle,feature]=value
 
 
 @wp.kernel
@@ -298,21 +412,27 @@ def scatter_affine_p2g(
     grid_len:int,
     grid_hei:int,
     num_particles:int,
+    grids_per_sample:int,
     num_grids:int,
 ):
     particle=wp.tid()
     if particle<num_particles:
         cell=grid_idx[particle]
         if cell>=0 and cell<num_grids:
+            local_cell=cell%grids_per_sample
+            grid_base=cell-local_cell
             domain_x=grid_size*float(grid_len)
             domain_y=grid_size*float(grid_hei)
-            cell_x=cell%grid_len
-            cell_y=cell//grid_len
+            cell_x=local_cell%grid_len
+            cell_y=local_cell//grid_len
             for offset_x in range(-2,3):
                 for offset_y in range(-2,3):
-                    grid=kernels.grid_id(cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei)
+                    local_grid=kernels.grid_id(
+                        cell_x+offset_x,cell_y+offset_y,grid_len,grid_hei
+                    )
+                    grid=grid_base+local_grid
                     displacement=kernels.periodic_diff(
-                        grid_pos[grid],particle_pos[particle],domain_x,domain_y
+                        grid_pos[local_grid],particle_pos[particle],domain_x,domain_y
                     )
                     normalized=displacement/grid_size
                     weight=(
@@ -346,6 +466,7 @@ def affine_regularizer(
     regularizer:wp.array(dtype=float),
     grid_size:float,
     velocity_scale:float,
+    particles_per_sample:int,
     num_particles:int,
 ):
     particle=wp.tid()
@@ -357,7 +478,8 @@ def affine_regularizer(
             +affine[1,0]*affine[1,0]
             +affine[1,1]*affine[1,1]
         )
-        wp.atomic_add(regularizer,0,value/float(num_particles))
+        batch=particle//particles_per_sample
+        wp.atomic_add(regularizer,batch,value/float(particles_per_sample))
 
 
 @wp.kernel
@@ -372,6 +494,7 @@ def phase1_loss(
     regularizer_weight:float,
     batch_scale:float,
     mass_eps:float,
+    grids_per_sample:int,
     num_grids:int,
 ):
     grid=wp.tid()
@@ -383,9 +506,11 @@ def phase1_loss(
             /(total_mass+mass_eps)
         )
         wp.atomic_add(loss,0,batch_scale*value)
-        if grid==0:
+        local_grid=grid%grids_per_sample
+        if local_grid==0:
+            batch=grid//grids_per_sample
             wp.atomic_add(
-                loss,0,batch_scale*regularizer_weight*regularizer[0]
+                loss,0,batch_scale*regularizer_weight*regularizer[batch]
             )
 
 
@@ -783,44 +908,47 @@ def sample_initial_positions(rng,poisson_disk_sampler):
 
 
 class StudentState:
-    def __init__(self,device):
+    def __init__(self,device,batch_size):
         self.device=wp.get_device(device)
+        self.batch_size=batch_size
+        self.num_particles=batch_size*NUM_PARTICLES
+        self.num_grids=batch_size*STUDENT_NUM_GRIDS
         self.grid_pos=wp.array(
             STUDENT_GRID_POSITIONS,dtype=wp.vec2,device=self.device
         )
         self.particle_pos=wp.empty(
-            NUM_PARTICLES,dtype=wp.vec2,device=self.device
+            self.num_particles,dtype=wp.vec2,device=self.device
         )
         self.particle_vel=wp.empty(
-            NUM_PARTICLES,dtype=wp.vec2,device=self.device
+            self.num_particles,dtype=wp.vec2,device=self.device
         )
         self.teacher_affine=wp.empty(
-            NUM_PARTICLES,dtype=wp.mat22,device=self.device
+            self.num_particles,dtype=wp.mat22,device=self.device
         )
-        self.grid_idx=wp.empty(NUM_PARTICLES,dtype=int,device=self.device)
+        self.grid_idx=wp.empty(self.num_particles,dtype=int,device=self.device)
         self.grid_mass=wp.zeros(
-            STUDENT_NUM_GRIDS,dtype=float,device=self.device
+            self.num_grids,dtype=float,device=self.device
         )
         self.pic_momentum=wp.zeros(
-            (STUDENT_NUM_GRIDS,2),dtype=float,device=self.device
+            (self.num_grids,2),dtype=float,device=self.device
         )
         self.target_momentum=wp.zeros(
-            (STUDENT_NUM_GRIDS,2),dtype=float,device=self.device
+            (self.num_grids,2),dtype=float,device=self.device
         )
         self.pic_velocity=wp.empty(
-            (STUDENT_NUM_GRIDS,2),dtype=float,device=self.device
+            (self.num_grids,2),dtype=float,device=self.device
         )
         self.target_velocity=wp.empty(
-            (STUDENT_NUM_GRIDS,2),dtype=float,device=self.device
+            (self.num_grids,2),dtype=float,device=self.device
         )
         self.grid_rho=wp.empty(
-            STUDENT_NUM_GRIDS,dtype=float,device=self.device
+            self.num_grids,dtype=float,device=self.device
         )
         self.grid_gradient=wp.empty(
-            STUDENT_NUM_GRIDS,dtype=wp.mat22,device=self.device
+            self.num_grids,dtype=wp.mat22,device=self.device
         )
         self.particle_features=wp.empty(
-            (NUM_PARTICLES,FEATURE_DIM),dtype=float,device=self.device
+            (self.num_particles,FEATURE_DIM),dtype=float,device=self.device
         )
 
     def build_reference(self,positions,velocity,teacher_affine):
@@ -829,7 +957,7 @@ class StudentState:
         self.teacher_affine.assign(teacher_affine)
         wp.launch(
             compute_grid_indices,
-            dim=NUM_PARTICLES,
+            dim=self.num_particles,
             inputs=[
                 self.particle_pos,
                 self.grid_idx,
@@ -837,6 +965,8 @@ class StudentState:
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
                 NUM_PARTICLES,
+                STUDENT_NUM_GRIDS,
+                self.num_particles,
             ],
             device=self.device,
         )
@@ -845,7 +975,7 @@ class StudentState:
         self.target_momentum.zero_()
         wp.launch(
             scatter_student_reference,
-            dim=NUM_PARTICLES,
+            dim=self.num_particles,
             inputs=[
                 self.particle_pos,
                 self.particle_vel,
@@ -859,14 +989,15 @@ class StudentState:
                 STUDENT_GRID_SIZE,
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
-                NUM_PARTICLES,
+                self.num_particles,
                 STUDENT_NUM_GRIDS,
+                self.num_grids,
             ],
             device=self.device,
         )
         wp.launch(
             normalize_student_reference,
-            dim=STUDENT_NUM_GRIDS,
+            dim=self.num_grids,
             inputs=[
                 self.grid_mass,
                 self.pic_momentum,
@@ -876,13 +1007,13 @@ class StudentState:
                 self.grid_rho,
                 STUDENT_GRID_SIZE,
                 MASS_EPS,
-                STUDENT_NUM_GRIDS,
+                self.num_grids,
             ],
             device=self.device,
         )
         wp.launch(
             compute_centered_velocity_gradient,
-            dim=STUDENT_NUM_GRIDS,
+            dim=self.num_grids,
             inputs=[
                 self.pic_velocity,
                 self.grid_gradient,
@@ -890,12 +1021,13 @@ class StudentState:
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
                 STUDENT_NUM_GRIDS,
+                self.num_grids,
             ],
             device=self.device,
         )
         wp.launch(
             build_particle_features,
-            dim=NUM_PARTICLES,
+            dim=self.num_particles,
             inputs=[
                 self.particle_pos,
                 self.particle_vel,
@@ -908,8 +1040,9 @@ class StudentState:
                 STUDENT_GRID_SIZE,
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
-                NUM_PARTICLES,
+                self.num_particles,
                 STUDENT_NUM_GRIDS,
+                self.num_grids,
                 RHO0,
                 U_REF,
                 MASS_EPS,
@@ -931,8 +1064,11 @@ class ModelContext:
         self.pic_momentum=state.pic_momentum
         self.pic_velocity=state.pic_velocity
         self.grid_rho=state.grid_rho
-        self.num_particles=NUM_PARTICLES
-        self.num_grids=STUDENT_NUM_GRIDS
+        self.batch_size=state.batch_size
+        self.particles_per_sample=NUM_PARTICLES
+        self.grids_per_sample=STUDENT_NUM_GRIDS
+        self.num_particles=state.num_particles
+        self.num_grids=state.num_grids
         self.velocity_scale=U_REF
         self.momentum_scale=RHO0*STUDENT_GRID_SIZE*STUDENT_GRID_SIZE*U_REF
         self.total_mass=TOTAL_MASS
@@ -943,29 +1079,29 @@ class ModelContext:
 
     def grid_features(self):
         grid_latent_sum=wp.zeros(
-            (STUDENT_NUM_GRIDS,LATENT_DIM),
+            (self.num_grids,LATENT_DIM),
             dtype=float,
             device=self.device,
             requires_grad=True,
         )
         grid_latent_weight=wp.zeros(
-            STUDENT_NUM_GRIDS,dtype=float,device=self.device
+            self.num_grids,dtype=float,device=self.device
         )
         grid_latent=wp.empty(
-            (STUDENT_NUM_GRIDS,LATENT_DIM),
+            (self.num_grids,LATENT_DIM),
             dtype=float,
             device=self.device,
             requires_grad=True,
         )
         grid_features=wp.empty(
-            (STUDENT_NUM_GRIDS,GRID_FEATURE_DIM),
+            (self.num_grids,GRID_FEATURE_DIM),
             dtype=float,
             device=self.device,
             requires_grad=True,
         )
         wp.launch(
-            kernels.scatter_particle_latent,
-            dim=NUM_PARTICLES*LATENT_DIM,
+            scatter_particle_latent_batch,
+            dim=self.num_particles*LATENT_DIM,
             inputs=[
                 self.particle_pos,
                 self.particle_latent,
@@ -977,28 +1113,29 @@ class ModelContext:
                 STUDENT_GRID_SIZE,
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
-                NUM_PARTICLES,
+                self.num_particles,
                 STUDENT_NUM_GRIDS,
+                self.num_grids,
                 LATENT_DIM,
             ],
             device=self.device,
         )
         wp.launch(
             kernels.normalize_grid_latent,
-            dim=STUDENT_NUM_GRIDS*LATENT_DIM,
+            dim=self.num_grids*LATENT_DIM,
             inputs=[
                 grid_latent_sum,
                 grid_latent_weight,
                 grid_latent,
                 MASS_EPS,
-                STUDENT_NUM_GRIDS,
+                self.num_grids,
                 LATENT_DIM,
             ],
             device=self.device,
         )
         wp.launch(
             assemble_grid_features,
-            dim=STUDENT_NUM_GRIDS,
+            dim=self.num_grids,
             inputs=[
                 grid_latent,
                 self.pic_velocity,
@@ -1008,25 +1145,30 @@ class ModelContext:
                 RHO0,
                 STUDENT_GRID_SIZE,
                 U_REF,
-                STUDENT_NUM_GRIDS,
+                self.num_grids,
                 LATENT_DIM,
             ],
             device=self.device,
         )
         return grid_features.reshape(
-            (1,STUDENT_GRID_HEI,STUDENT_GRID_LEN,GRID_FEATURE_DIM)
+            (
+                self.batch_size,
+                STUDENT_GRID_HEI,
+                STUDENT_GRID_LEN,
+                GRID_FEATURE_DIM,
+            )
         )
 
     def gather_grid_context(self,grid_context):
         particle_context=wp.empty(
-            (NUM_PARTICLES,LATENT_DIM),
+            (self.num_particles,LATENT_DIM),
             dtype=float,
             device=self.device,
             requires_grad=True,
         )
         wp.launch(
-            kernels.gather_grid_context,
-            dim=NUM_PARTICLES*LATENT_DIM,
+            gather_grid_context_batch,
+            dim=self.num_particles*LATENT_DIM,
             inputs=[
                 self.particle_pos,
                 grid_context,
@@ -1036,8 +1178,9 @@ class ModelContext:
                 STUDENT_GRID_SIZE,
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
-                NUM_PARTICLES,
+                self.num_particles,
                 STUDENT_NUM_GRIDS,
+                self.num_grids,
                 LATENT_DIM,
             ],
             device=self.device,
@@ -1046,16 +1189,16 @@ class ModelContext:
 
     def affine_from_raw(self,raw_affine):
         particle_affine=wp.empty(
-            NUM_PARTICLES,dtype=wp.mat22,device=self.device,requires_grad=True
+            self.num_particles,dtype=wp.mat22,device=self.device,requires_grad=True
         )
         wp.launch(
             scale_affine_output,
-            dim=NUM_PARTICLES,
+            dim=self.num_particles,
             inputs=[
                 raw_affine,
                 particle_affine,
                 2.0*U_REF/STUDENT_GRID_SIZE,
-                NUM_PARTICLES,
+                self.num_particles,
             ],
             device=self.device,
         )
@@ -1063,20 +1206,20 @@ class ModelContext:
 
     def affine_p2g(self,particle_affine):
         grid_momentum=wp.zeros(
-            (STUDENT_NUM_GRIDS,2),
+            (self.num_grids,2),
             dtype=float,
             device=self.device,
             requires_grad=True,
         )
         grid_velocity=wp.empty(
-            (STUDENT_NUM_GRIDS,2),
+            (self.num_grids,2),
             dtype=float,
             device=self.device,
             requires_grad=True,
         )
         wp.launch(
             scatter_affine_p2g,
-            dim=NUM_PARTICLES,
+            dim=self.num_particles,
             inputs=[
                 self.particle_pos,
                 self.particle_vel,
@@ -1088,36 +1231,40 @@ class ModelContext:
                 STUDENT_GRID_SIZE,
                 STUDENT_GRID_LEN,
                 STUDENT_GRID_HEI,
-                NUM_PARTICLES,
+                self.num_particles,
                 STUDENT_NUM_GRIDS,
+                self.num_grids,
             ],
             device=self.device,
         )
         wp.launch(
             normalize_grid_momentum,
-            dim=STUDENT_NUM_GRIDS,
+            dim=self.num_grids,
             inputs=[
                 grid_momentum,
                 self.grid_mass,
                 grid_velocity,
                 MASS_EPS,
-                STUDENT_NUM_GRIDS,
+                self.num_grids,
             ],
             device=self.device,
         )
         return grid_momentum,grid_velocity
 
     def affine_regularizer(self,particle_affine):
-        regularizer=wp.zeros(1,dtype=float,device=self.device,requires_grad=True)
+        regularizer=wp.zeros(
+            self.batch_size,dtype=float,device=self.device,requires_grad=True
+        )
         wp.launch(
             affine_regularizer,
-            dim=NUM_PARTICLES,
+            dim=self.num_particles,
             inputs=[
                 particle_affine,
                 regularizer,
                 STUDENT_GRID_SIZE,
                 U_REF,
                 NUM_PARTICLES,
+                self.num_particles,
             ],
             device=self.device,
         )
@@ -1203,18 +1350,30 @@ def save_checkpoint(model_name,update,encoder,model,losses):
     return path
 
 
-def prepare_sample(rng,poisson_disk_sampler,student):
-    positions=sample_initial_positions(rng,poisson_disk_sampler)
-    field=sample_fourier_field(rng)
-    velocity,gradient=evaluate_fourier_field(positions,field)
-    student.build_reference(positions,velocity,gradient)
+def prepare_batch(rng,poisson_disk_sampler,student):
+    positions=[]
+    velocities=[]
+    gradients=[]
+    for _ in range(student.batch_size):
+        sample_positions=sample_initial_positions(rng,poisson_disk_sampler)
+        field=sample_fourier_field(rng)
+        sample_velocity,sample_gradient=evaluate_fourier_field(
+            sample_positions,field
+        )
+        positions.append(sample_positions)
+        velocities.append(sample_velocity)
+        gradients.append(sample_gradient)
+    student.build_reference(
+        np.concatenate(positions,axis=0),
+        np.concatenate(velocities,axis=0),
+        np.concatenate(gradients,axis=0),
+    )
 
 
-def train_sample(
+def train_batch(
     student,
     encoder,
     model,
-    batch_scale,
 ):
     loss=wp.zeros(1,dtype=float,device=student.device,requires_grad=True)
     tape=wp.Tape()
@@ -1224,7 +1383,7 @@ def train_sample(
         output=model.forward(context)
         wp.launch(
             phase1_loss,
-            dim=STUDENT_NUM_GRIDS,
+            dim=student.num_grids,
             inputs=[
                 output["velocity"],
                 student.target_velocity,
@@ -1234,9 +1393,10 @@ def train_sample(
                 TOTAL_MASS,
                 U_REF,
                 REGULARIZER_WEIGHT,
-                batch_scale,
+                1.0/float(student.batch_size),
                 MASS_EPS,
                 STUDENT_NUM_GRIDS,
+                student.num_grids,
             ],
             device=student.device,
         )
@@ -1258,7 +1418,7 @@ def train(
             "Set POISSON_DISK_SAMPLER or pass poisson_disk_sampler to train()."
         )
     rng=np.random.default_rng(TRAIN_SEED)
-    student=StudentState(device)
+    student=StudentState(device,batch_size)
     encoder=MLP([FEATURE_DIM,32,32,LATENT_DIM],device,TRAIN_SEED+10)
     model=create_model(model_name,device,TRAIN_SEED+1000)
     parameters=encoder.parameters()+model.parameters()
@@ -1274,12 +1434,8 @@ def train(
     losses=[]
     for update in range(1,max_updates+1):
         clear_parameter_gradients(parameters)
-        update_loss=0.0
-        for _ in range(batch_size):
-            prepare_sample(rng,poisson_disk_sampler,student)
-            update_loss+=train_sample(
-                student,encoder,model,1.0/float(batch_size)
-            )
+        prepare_batch(rng,poisson_disk_sampler,student)
+        update_loss=train_batch(student,encoder,model)
         learning_rate=learning_rate_at(update)
         gradient_norm=apply_adamw(
             optimizer,parameters,learning_rate,student.device
