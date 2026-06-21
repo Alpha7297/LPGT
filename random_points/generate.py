@@ -1,4 +1,4 @@
-"""快速生成适用于周期 P2G 初始化的随机分层粒子点集。"""
+"""生成多分辨率 phase1 使用的周期抖动粒子点集。"""
 
 import hashlib
 import json
@@ -9,22 +9,24 @@ import numpy as np
 
 
 OUTPUT_DIR=os.path.join(os.path.dirname(os.path.abspath(__file__)),"outputs")
+GRID_RESOLUTIONS=(32,40,44,48,52,56,60,64,72)
 SET_COUNT=16
+PARTICLES_PER_CELL=4
 SEED=0
 DTYPE=np.float32
 MIN_DISTANCE_RATIO=0.7
 JITTER_FRACTION=0.149
-CONFIGURATIONS=(
-    (256,"periodic_256x256x4.npy"),
-    (64,"periodic_64x64x4.npy"),
+ALGORITHM="bounded_periodic_jittered_lattice_v2"
+CONFIGURATIONS=tuple(
+    (resolution,f"periodic_{resolution}x{resolution}x4.npy")
+    for resolution in GRID_RESOLUTIONS
 )
-ALGORITHM="bounded_periodic_jittered_lattice_v1"
 
 _POINT_SET_CACHE={}
 
 
 def create_base_lattice(subgrid_resolution):
-    coordinate=(np.arange(subgrid_resolution,dtype=DTYPE)+0.5)
+    coordinate=np.arange(subgrid_resolution,dtype=DTYPE)+0.5
     x=np.tile(coordinate,subgrid_resolution)
     y=np.repeat(coordinate,subgrid_resolution)
     return np.stack((x,y),axis=-1)
@@ -44,7 +46,7 @@ def periodic_min_distance(points,subgrid_resolution):
 
 def validate_point_set(points,grid_resolution):
     subgrid_resolution=2*grid_resolution
-    expected_count=subgrid_resolution*subgrid_resolution
+    expected_count=PARTICLES_PER_CELL*grid_resolution*grid_resolution
     if points.shape!=(expected_count,2):
         raise ValueError(
             f"Expected shape ({expected_count},2),got {points.shape}"
@@ -59,9 +61,10 @@ def validate_point_set(points,grid_resolution):
     cell_y=np.floor(points[:,1]*grid_resolution).astype(np.int32)
     cell_id=cell_y*grid_resolution+cell_x
     occupancy=np.bincount(cell_id,minlength=grid_resolution*grid_resolution)
-    if np.any(occupancy!=4):
+    if np.any(occupancy!=PARTICLES_PER_CELL):
         raise ValueError(
-            f"Every {grid_resolution}x{grid_resolution} cell must contain 4 points"
+            f"Every {grid_resolution}x{grid_resolution} cell must contain "
+            f"{PARTICLES_PER_CELL} points before translation"
         )
     minimum=periodic_min_distance(points,subgrid_resolution)
     required=MIN_DISTANCE_RATIO/subgrid_resolution
@@ -75,7 +78,7 @@ def validate_point_set(points,grid_resolution):
 
 def generate_point_sets(grid_resolution,set_count,seed,path):
     subgrid_resolution=2*grid_resolution
-    point_count=subgrid_resolution*subgrid_resolution
+    point_count=PARTICLES_PER_CELL*grid_resolution*grid_resolution
     spacing=1.0/subgrid_resolution
     base=create_base_lattice(subgrid_resolution)
     rng=np.random.default_rng(seed)
@@ -94,8 +97,7 @@ def generate_point_sets(grid_resolution,set_count,seed,path):
             jitter=rng.uniform(
                 -JITTER_FRACTION,JITTER_FRACTION,size=(point_count,2)
             ).astype(DTYPE)
-            points=(base+jitter)*spacing
-            points=np.asarray(points,dtype=DTYPE)
+            points=np.asarray((base+jitter)*spacing,dtype=DTYPE)
             minimum=validate_point_set(points,grid_resolution)
             point_sets[set_id]=points
             minimum_distances.append(minimum)
@@ -112,7 +114,7 @@ def generate_point_sets(grid_resolution,set_count,seed,path):
     return {
         "grid_resolution":grid_resolution,
         "subgrid_resolution":subgrid_resolution,
-        "particles_per_cell":4,
+        "particles_per_cell":PARTICLES_PER_CELL,
         "point_count":point_count,
         "set_count":set_count,
         "seed":seed,
@@ -147,6 +149,8 @@ def generate_all():
     metadata={
         "algorithm":ALGORITHM,
         "domain":"[0,1)^2 periodic",
+        "grid_resolutions":list(GRID_RESOLUTIONS),
+        "particles_per_cell":PARTICLES_PER_CELL,
         "set_count":SET_COUNT,
         "root_seed":SEED,
         "min_distance_ratio":MIN_DISTANCE_RATIO,
@@ -187,29 +191,23 @@ def load_point_sets(grid_resolution,mmap_mode="r"):
         )
     cache_key=(grid_resolution,mmap_mode)
     if cache_key not in _POINT_SET_CACHE:
-        _POINT_SET_CACHE[cache_key]=np.load(path,mmap_mode=mmap_mode)
+        point_sets=np.load(path,mmap_mode=mmap_mode)
+        expected=(SET_COUNT,PARTICLES_PER_CELL*grid_resolution*grid_resolution,2)
+        if point_sets.shape!=expected:
+            raise ValueError(
+                f"Expected point-set shape {expected},got {point_sets.shape}"
+            )
+        _POINT_SET_CACHE[cache_key]=point_sets
     return _POINT_SET_CACHE[cache_key]
 
 
-def phase1_sampler(rng,num_particles,min_distance,set_count,output_dir):
-    del output_dir
-    if num_particles==256*256*4:
-        grid_resolution=256
-    elif num_particles==64*64*4:
-        grid_resolution=64
-    else:
-        raise ValueError(f"Unsupported particle count {num_particles}")
+def phase1_sampler(rng,grid_resolution,set_count=SET_COUNT):
     point_sets=load_point_sets(grid_resolution)
     available=min(int(set_count),point_sets.shape[0])
     if available<=0:
         raise ValueError("set_count must be positive")
-    guaranteed=(1.0-2.0*JITTER_FRACTION)/(2*grid_resolution)
-    if min_distance>guaranteed+1.0e-12:
-        raise ValueError(
-            f"Requested min_distance {min_distance} exceeds generated guarantee {guaranteed}"
-        )
     set_id=int(rng.integers(0,available))
-    return point_sets[set_id]
+    return set_id,np.asarray(point_sets[set_id],dtype=DTYPE)
 
 
 if __name__=="__main__":
