@@ -47,7 +47,7 @@ POLYPIC_RANK_TOLERANCE=1.0e-5
 POLYPIC_CONDITION_RATIO_MIN=1.0e-5
 POLYNOMIAL_ERROR_TOLERANCE=2.0e-4
 PHASE1_CHECKPOINT=os.path.join(
-    ROOT_DIR,"outputs","phase1_new","checkpoints","model1_10000.npz"
+    ROOT_DIR,"outputs","phase1_new","checkpoints","model1_19400.npz"
 )
 PHASE2_CHECKPOINT=os.path.join(
     ROOT_DIR,"outputs","phase2","checkpoints","model1_8000.npz"
@@ -402,7 +402,7 @@ class FrozenLearnedPG:
             phase1_train.MLP,self.device,phase1_train.TRAIN_SEED+1000
         )
         load_checkpoint(
-            PHASE1_CHECKPOINT,self.p2g_encoder,self.p2g_model,10000
+            PHASE1_CHECKPOINT,self.p2g_encoder,self.p2g_model,19400
         )
         self.g2p_encoder=phase2_train.FeatureEncoder(
             self.device,phase2_train.TRAIN_SEED+10

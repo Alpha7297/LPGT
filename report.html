@@ -1,0 +1,1030 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Learned Particle-Grid Transfer 项目汇报：核心思路、训练设置与测试结果">
+<title>Learned Particle-Grid Transfer · 项目汇报</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;family=Noto+Serif+SC:wght@600;700;900&amp;display=swap" rel="stylesheet">
+<script>
+  window.MathJax={
+    tex:{
+      inlineMath:[["\\(","\\)"]],
+      displayMath:[["\\[","\\]"]],
+      processEscapes:true
+    },
+    chtml:{scale:1},
+    options:{
+      skipHtmlTags:["script","noscript","style","textarea","pre","code"]
+    }
+  };
+</script>
+<script defer crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js"></script>
+<style>
+  :root {
+    --font-display: 'Noto Serif SC', 'Songti SC', Georgia, serif;
+    --font-body: 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+    --font-mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
+
+    --bg: #f2f0e8;
+    --surface: #fbfaf6;
+    --surface-2: #eceff0;
+    --surface-3: #e5e8e7;
+    --border: rgba(24, 47, 69, 0.12);
+    --border-strong: rgba(24, 47, 69, 0.24);
+    --text: #172b3c;
+    --text-dim: #617181;
+    --navy: #1e3a5f;
+    --navy-dim: rgba(30, 58, 95, 0.09);
+    --blue: #376b8a;
+    --blue-dim: rgba(55, 107, 138, 0.10);
+    --gold: #b47b20;
+    --gold-dim: rgba(180, 123, 32, 0.11);
+    --green: #2f7765;
+    --green-dim: rgba(47, 119, 101, 0.10);
+    --red: #9b4d46;
+    --red-dim: rgba(155, 77, 70, 0.10);
+    --shadow: 0 12px 30px rgba(29, 48, 63, 0.08);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101820;
+      --surface: #18232d;
+      --surface-2: #202d37;
+      --surface-3: #26343e;
+      --border: rgba(222, 232, 238, 0.09);
+      --border-strong: rgba(222, 232, 238, 0.18);
+      --text: #e8edf0;
+      --text-dim: #9eabb5;
+      --navy: #91bad7;
+      --navy-dim: rgba(145, 186, 215, 0.12);
+      --blue: #79b5d2;
+      --blue-dim: rgba(121, 181, 210, 0.12);
+      --gold: #e2b55d;
+      --gold-dim: rgba(226, 181, 93, 0.13);
+      --green: #76c7ad;
+      --green-dim: rgba(118, 199, 173, 0.12);
+      --red: #df9188;
+      --red-dim: rgba(223, 145, 136, 0.12);
+      --shadow: 0 14px 34px rgba(0, 0, 0, 0.22);
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    color: var(--text);
+    font-family: var(--font-body);
+    line-height: 1.65;
+    overflow-wrap: break-word;
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(var(--border) 1px, transparent 1px),
+      linear-gradient(90deg, var(--border) 1px, transparent 1px),
+      radial-gradient(circle at 78% 8%, var(--gold-dim), transparent 27%),
+      radial-gradient(circle at 12% 55%, var(--blue-dim), transparent 32%);
+    background-size: 32px 32px, 32px 32px, auto, auto;
+    padding: 32px 38px 72px;
+  }
+
+  a { color: var(--navy); }
+  code, .mono { font-family: var(--font-mono); }
+
+  .wrap {
+    width: min(1440px, 100%);
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: 185px minmax(0, 1fr);
+    gap: 0 42px;
+  }
+  .main { min-width: 0; }
+
+  .toc {
+    position: sticky;
+    top: 24px;
+    align-self: start;
+    grid-row: 1 / -1;
+    max-height: calc(100dvh - 48px);
+    overflow-y: auto;
+    padding: 14px 0;
+  }
+  .toc-title {
+    padding-bottom: 10px;
+    margin-bottom: 9px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-dim);
+    font: 600 10px/1.4 var(--font-mono);
+    letter-spacing: 1.8px;
+    text-transform: uppercase;
+  }
+  .toc a {
+    display: block;
+    margin: 1px 0;
+    padding: 7px 9px;
+    border-left: 2px solid transparent;
+    border-radius: 0 6px 6px 0;
+    color: var(--text-dim);
+    font-size: 12px;
+    text-decoration: none;
+    transition: color .15s ease, background .15s ease, border-color .15s ease;
+  }
+  .toc a:hover { color: var(--text); background: var(--surface-2); }
+  .toc a.active {
+    color: var(--navy);
+    background: var(--navy-dim);
+    border-left-color: var(--gold);
+    font-weight: 600;
+  }
+
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes fadeScale {
+    from { opacity: 0; transform: scale(.96); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .animate {
+    animation: fadeUp .45s ease-out both;
+    animation-delay: calc(var(--i, 0) * .055s);
+  }
+  .kpi { animation: fadeScale .42s ease-out both; animation-delay: calc(var(--i, 0) * .06s); }
+
+  .hero {
+    position: relative;
+    overflow: hidden;
+    padding: clamp(32px, 5vw, 64px);
+    border: 1px solid color-mix(in srgb, var(--border) 55%, var(--navy) 45%);
+    background: color-mix(in srgb, var(--surface) 92%, var(--navy) 8%);
+    box-shadow: var(--shadow);
+  }
+  .hero::before {
+    content: '';
+    position: absolute;
+    width: 260px;
+    height: 260px;
+    right: -82px;
+    top: -92px;
+    border: 1px solid var(--gold);
+    border-radius: 50%;
+    opacity: .32;
+  }
+  .hero::after {
+    content: '';
+    position: absolute;
+    width: 190px;
+    height: 190px;
+    right: -38px;
+    top: -56px;
+    border: 1px solid var(--navy);
+    border-radius: 50%;
+    opacity: .24;
+  }
+  .eyebrow, .section-kicker {
+    color: var(--gold);
+    font: 600 11px/1.4 var(--font-mono);
+    letter-spacing: 1.8px;
+    text-transform: uppercase;
+  }
+  h1 {
+    max-width: 880px;
+    margin: 15px 0 18px;
+    font: 900 clamp(40px, 6vw, 76px)/1.03 var(--font-display);
+    letter-spacing: -.045em;
+    text-wrap: balance;
+  }
+  .hero-lead {
+    max-width: 790px;
+    margin: 0;
+    color: var(--text-dim);
+    font-size: clamp(16px, 1.4vw, 20px);
+    line-height: 1.75;
+  }
+  .hero-meta {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 26px;
+  }
+  .tag {
+    padding: 5px 9px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-dim);
+    font: 500 10px/1.4 var(--font-mono);
+    letter-spacing: .4px;
+  }
+  .tag--gold { border-color: color-mix(in srgb, var(--border) 40%, var(--gold) 60%); color: var(--gold); }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr 1fr 1fr;
+    gap: 14px;
+    margin: 18px 0 48px;
+  }
+  .kpi {
+    min-width: 0;
+    padding: 22px 20px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: 0 4px 14px rgba(28, 48, 64, .05);
+  }
+  .kpi:first-child { border-top: 3px solid var(--gold); }
+  .kpi:nth-child(2) { border-top: 3px solid var(--blue); }
+  .kpi:nth-child(3), .kpi:nth-child(4) { border-top: 3px solid var(--green); }
+  .kpi-value {
+    font: 700 clamp(25px, 3vw, 38px)/1.05 var(--font-mono);
+    letter-spacing: -.04em;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-label {
+    margin-top: 10px;
+    color: var(--text-dim);
+    font: 600 10px/1.45 var(--font-mono);
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+  .kpi-note { margin-top: 7px; color: var(--text-dim); font-size: 12px; }
+
+  section { margin: 0 0 58px; scroll-margin-top: 24px; }
+  .sec-head {
+    display: grid;
+    grid-template-columns: 52px minmax(0, 1fr);
+    gap: 16px;
+    align-items: end;
+    margin: 0 0 22px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-strong);
+  }
+  .sec-num {
+    color: var(--gold);
+    font: 600 12px/1 var(--font-mono);
+    letter-spacing: 1px;
+  }
+  h2 {
+    margin: 0;
+    font: 700 clamp(26px, 3vw, 38px)/1.15 var(--font-display);
+    letter-spacing: -.025em;
+  }
+  h3 { margin: 0 0 10px; font: 700 18px/1.35 var(--font-display); }
+  p { margin: 0 0 1em; }
+
+  .ve-card {
+    min-width: 0;
+    padding: 22px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .ve-card--elevated { box-shadow: var(--shadow); }
+  .ve-card--recessed {
+    background: color-mix(in srgb, var(--bg) 68%, var(--surface) 32%);
+    box-shadow: inset 0 1px 3px rgba(22, 40, 55, .07);
+  }
+  .ve-card--navy { border-top: 3px solid var(--navy); }
+  .ve-card--gold { border-top: 3px solid var(--gold); }
+  .ve-card--green { border-top: 3px solid var(--green); }
+  .ve-card__label {
+    margin-bottom: 11px;
+    color: var(--navy);
+    font: 600 10px/1.4 var(--font-mono);
+    letter-spacing: 1.4px;
+    text-transform: uppercase;
+  }
+  .muted { color: var(--text-dim); }
+  .small { font-size: 12px; }
+
+  .summary-grid {
+    display: grid;
+    grid-template-columns: 1.3fr .7fr;
+    gap: 16px;
+  }
+  .principles { display: grid; gap: 10px; }
+  .principle {
+    display: grid;
+    grid-template-columns: 30px minmax(0, 1fr);
+    gap: 11px;
+    align-items: start;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .principle:last-child { border-bottom: 0; }
+  .principle-num {
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    background: var(--navy-dim);
+    color: var(--navy);
+    font: 600 11px var(--font-mono);
+  }
+
+  .equation {
+    overflow-x: auto;
+    margin: 14px 0;
+    padding: 16px 18px;
+    border-left: 3px solid var(--gold);
+    background: var(--gold-dim);
+    color: var(--text);
+    font: 500 clamp(13px, 1.4vw, 17px)/1.7 var(--font-mono);
+    white-space: nowrap;
+  }
+  .equation mjx-container { margin: 0 !important; }
+  .equation--blue { border-left-color: var(--blue); background: var(--blue-dim); }
+  .equation--green { border-left-color: var(--green); background: var(--green-dim); }
+
+  .metric-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin: 0 0 18px;
+  }
+  .metric-formula {
+    min-width: 0;
+    padding: 15px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    overflow-x: auto;
+  }
+  .metric-formula__label {
+    margin-bottom: 9px;
+    color: var(--text-dim);
+    font: 600 10px/1.4 var(--font-mono);
+    letter-spacing: .8px;
+    text-transform: uppercase;
+  }
+  .metric-formula mjx-container { margin: 0 !important; font-size: 88% !important; }
+
+  .phase-strip {
+    display: grid;
+    grid-template-columns: 1fr 34px 1fr 34px 1fr;
+    gap: 8px;
+    align-items: stretch;
+    margin-top: 18px;
+  }
+  .phase {
+    padding: 20px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .phase-id { color: var(--gold); font: 600 10px var(--font-mono); letter-spacing: 1.2px; }
+  .phase-name { margin: 7px 0 5px; font: 700 17px var(--font-display); }
+  .phase-desc { color: var(--text-dim); font-size: 12px; }
+  .phase-arrow { display: grid; place-items: center; color: var(--gold); font-size: 22px; }
+
+  .branch-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+  .branch-flow { display: grid; gap: 9px; margin-top: 16px; }
+  .flow-step {
+    position: relative;
+    padding: 13px 14px 13px 47px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 13px;
+  }
+  .flow-step::before {
+    content: attr(data-step);
+    position: absolute;
+    left: 13px;
+    top: 13px;
+    color: var(--gold);
+    font: 600 10px var(--font-mono);
+  }
+  .flow-step + .flow-step::after {
+    content: '';
+    position: absolute;
+    width: 1px;
+    height: 10px;
+    left: 26px;
+    top: -10px;
+    background: var(--border-strong);
+  }
+  .network {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    overflow-x: auto;
+    padding: 9px 0 2px;
+  }
+  .layer {
+    flex: 0 0 auto;
+    min-width: 46px;
+    padding: 8px 10px;
+    text-align: center;
+    border: 1px solid var(--border);
+    background: var(--navy-dim);
+    color: var(--navy);
+    font: 600 12px var(--font-mono);
+  }
+  .layer-arrow { flex: 0 0 auto; color: var(--text-dim); }
+
+  .train-layout {
+    display: grid;
+    grid-template-columns: .8fr 1.2fr;
+    gap: 18px;
+  }
+  .spec-list { list-style: none; padding: 0; margin: 0; }
+  .spec-list li {
+    position: relative;
+    padding: 10px 0 10px 17px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .spec-list li:last-child { border-bottom: 0; }
+  .spec-list li::before { content: ''; position: absolute; left: 0; top: 18px; width: 6px; height: 6px; background: var(--gold); }
+  .checkpoint {
+    margin-top: 14px;
+    padding: 11px 12px;
+    border: 1px dashed var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font: 500 11px/1.65 var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+  .schedule {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .schedule-step { padding: 15px; background: var(--surface); border-right: 1px solid var(--border); }
+  .schedule-step:last-child { border-right: 0; }
+  .schedule-range { color: var(--text-dim); font: 500 10px var(--font-mono); }
+  .schedule-lr { margin-top: 4px; color: var(--navy); font: 600 16px var(--font-mono); }
+
+  .table-wrap {
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  caption { padding: 13px 16px; color: var(--text-dim); text-align: left; font: 500 11px var(--font-mono); }
+  th {
+    padding: 12px 14px;
+    background: var(--surface-2);
+    border-bottom: 2px solid var(--border-strong);
+    color: var(--text-dim);
+    text-align: left;
+    font: 600 10px var(--font-mono);
+    letter-spacing: .7px;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  td { padding: 13px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:nth-child(even) { background: color-mix(in srgb, var(--surface) 94%, var(--blue) 6%); }
+  tbody tr:hover { background: var(--gold-dim); }
+  td.num, th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .method-learned { color: var(--green); font-weight: 700; }
+  .improve { color: var(--green); font: 600 12px var(--font-mono); white-space: nowrap; }
+
+  .chain {
+    display: grid;
+    grid-template-columns: 1fr 54px 1fr 54px 1fr;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 18px;
+  }
+  .chain-step {
+    padding: 19px 16px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    text-align: center;
+  }
+  .chain-symbol { color: var(--navy); font: 600 20px var(--font-mono); }
+  .chain-label { margin-top: 5px; color: var(--text-dim); font-size: 11px; }
+  .chain-arrow { color: var(--gold); text-align: center; font: 600 21px var(--font-mono); }
+
+  .result-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-top: 18px;
+  }
+  .result-card { padding: 20px; border: 1px solid var(--border); background: var(--surface); }
+  .result-title { color: var(--navy); font: 600 11px var(--font-mono); letter-spacing: 1px; text-transform: uppercase; }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr) 60px;
+    gap: 10px;
+    align-items: center;
+    margin-top: 13px;
+  }
+  .bar-label { font-size: 12px; }
+  .bar-track { height: 7px; overflow: hidden; background: var(--surface-2); }
+  .bar-fill { height: 100%; background: var(--green); }
+  .bar-value { text-align: right; color: var(--green); font: 600 11px var(--font-mono); }
+
+  .callout {
+    margin-top: 18px;
+    padding: 17px 19px;
+    border-left: 4px solid var(--gold);
+    background: var(--gold-dim);
+    font-size: 13px;
+  }
+  .callout strong { color: var(--gold); }
+  .callout--limit { border-left-color: var(--red); background: var(--red-dim); }
+  .callout--limit strong { color: var(--red); }
+
+  .conclusion-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 10px;
+  }
+  .conclusion {
+    min-width: 0;
+    padding: 17px 15px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .conclusion-num { color: var(--gold); font: 600 10px var(--font-mono); }
+  .conclusion-text { margin-top: 8px; font-size: 12px; line-height: 1.65; }
+
+  footer {
+    margin-top: 26px;
+    padding-top: 18px;
+    border-top: 1px solid var(--border);
+    color: var(--text-dim);
+    font: 500 10px/1.6 var(--font-mono);
+  }
+
+  .summary-grid > *, .branch-grid > *, .train-layout > *, .result-grid > *, .metric-grid > *,
+  .kpi-grid > *, .phase-strip > *, .chain > *, .conclusion-grid > * { min-width: 0; }
+
+  @media (max-width: 1120px) {
+    .wrap { grid-template-columns: 1fr; }
+    body { padding-top: 0; }
+    .toc {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      display: flex;
+      gap: 4px;
+      max-height: none;
+      margin: 0 -38px;
+      padding: 10px 38px;
+      overflow-x: auto;
+      background: color-mix(in srgb, var(--bg) 92%, transparent 8%);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      grid-row: auto;
+    }
+    .toc-title { display: none; }
+    .toc a { flex: 0 0 auto; white-space: nowrap; border-left: 0; border-bottom: 2px solid transparent; border-radius: 5px 5px 0 0; }
+    .toc a.active { border-left: 0; border-bottom-color: var(--gold); }
+    .main { padding-top: 24px; }
+    section { scroll-margin-top: 58px; }
+    .conclusion-grid { grid-template-columns: repeat(3, 1fr); }
+  }
+
+  @media (max-width: 820px) {
+    body { padding-left: 20px; padding-right: 20px; }
+    .toc { margin: 0 -20px; padding-left: 20px; padding-right: 20px; }
+    .kpi-grid { grid-template-columns: 1fr 1fr; }
+    .summary-grid, .branch-grid, .train-layout, .result-grid { grid-template-columns: 1fr; }
+    .metric-grid { grid-template-columns: 1fr; }
+    .phase-strip { grid-template-columns: 1fr; }
+    .phase-arrow { transform: rotate(90deg); min-height: 22px; }
+    .chain { grid-template-columns: 1fr; }
+    .chain-arrow { transform: rotate(90deg); }
+    .conclusion-grid { grid-template-columns: 1fr 1fr; }
+  }
+
+  @media (max-width: 520px) {
+    .hero { padding: 26px 20px; }
+    .kpi-grid, .conclusion-grid { grid-template-columns: 1fr; }
+    .sec-head { grid-template-columns: 38px minmax(0, 1fr); gap: 8px; }
+    .schedule { grid-template-columns: 1fr; }
+    .schedule-step { border-right: 0; border-bottom: 1px solid var(--border); }
+    .schedule-step:last-child { border-bottom: 0; }
+    .bar-row { grid-template-columns: 88px minmax(0, 1fr) 52px; }
+  }
+
+  @media print {
+    body { padding: 0; background: #fff; }
+    .wrap { display: block; width: 100%; }
+    .toc { display: none; }
+    .hero, .ve-card, .kpi, .phase, .result-card, .conclusion { break-inside: avoid; box-shadow: none; }
+    section { break-inside: auto; margin-bottom: 34px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0ms !important; transition-duration: .01ms !important; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="toc" id="toc" aria-label="报告目录">
+    <div class="toc-title">Contents</div>
+    <a href="#summary" class="active">01 · 结论摘要</a>
+    <a href="#architecture">02 · 核心结构</a>
+    <a href="#p2g">03 · Learned P2G</a>
+    <a href="#g2p">04 · Learned G2P</a>
+    <a href="#training">05 · 训练设置</a>
+    <a href="#module-test">06 · 单模块测试</a>
+    <a href="#chain-test">07 · 完整链测试</a>
+    <a href="#limits">08 · 结论与边界</a>
+  </nav>
+
+  <main class="main">
+    <header class="hero animate" style="--i:0">
+      <div class="eyebrow">Research Report · 2D Periodic Transfer</div>
+      <h1>Learned Particle-Grid Transfer</h1>
+      <p class="hero-lead">以稳定的 PIC transfer 为基线，用局部神经残差恢复 P2G / G2P 中被平滑的速度结构；网络不替换物理求解器，并通过质量加权零均值投影保持总线性动量。</p>
+      <div class="hero-meta">
+        <span class="tag tag--gold">NVIDIA Warp</span>
+        <span class="tag">cell-centered grid</span>
+        <span class="tag">Model1 only</span>
+        <span class="tag">P2G @ 19400</span>
+        <span class="tag">G2P @ 8000</span>
+      </div>
+    </header>
+
+    <div class="kpi-grid" aria-label="关键结果">
+      <div class="kpi" style="--i:1">
+        <div class="kpi-value">99.08%</div>
+        <div class="kpi-label">P2G · IID 相对 PIC 改善</div>
+        <div class="kpi-note">质量加权网格速度误差</div>
+      </div>
+      <div class="kpi" style="--i:2">
+        <div class="kpi-value">98.02%</div>
+        <div class="kpi-label">G2P · IID 相对 PIC 改善</div>
+        <div class="kpi-note">粒子速度均方误差</div>
+      </div>
+      <div class="kpi" style="--i:3">
+        <div class="kpi-value">96.86%</div>
+        <div class="kpi-label">完整链 · IID 最终误差下降</div>
+        <div class="kpi-note">第二次 G2P，相对 PIC</div>
+      </div>
+      <div class="kpi" style="--i:4">
+        <div class="kpi-value">82.69%</div>
+        <div class="kpi-label">完整链 · OOD 最终误差下降</div>
+        <div class="kpi-note">高频外推，相对 PIC</div>
+      </div>
+    </div>
+
+    <section id="summary" class="animate" style="--i:5">
+      <div class="sec-head">
+        <div class="sec-num">01</div>
+        <div><div class="section-kicker">Executive Summary</div><h2>结论先行</h2></div>
+      </div>
+      <div class="summary-grid">
+        <div class="ve-card ve-card--elevated ve-card--navy">
+          <div class="ve-card__label">核心结论</div>
+          <p>Learned P2G Model1 与 Learned G2P Model1 在单次 transfer 上都显著优于 PIC。二者冻结并串联后，在 IID、Fourier OOD 以及训练未见的网格分辨率上仍优于 PIC 与 APIC。</p>
+          <div class="equation">\[
+            u_g^{\mathrm{learned}}=u_g^{\mathrm{PIC}}+\delta u_g,
+            \qquad
+            v_p^{\mathrm{learned}}=v_p^{\mathrm{PIC}}+\delta v_p.
+          \]</div>
+          <p class="muted small">实验说明局部 roundtrip residual 能有效揭示 PIC 在当前粒子布局和网格分辨率下丢失的局部速度信息。</p>
+        </div>
+        <div class="ve-card ve-card--recessed">
+          <div class="ve-card__label">三条约束</div>
+          <div class="principles">
+            <div class="principle"><div class="principle-num">A</div><div><strong>PIC 作为 residual baseline</strong><br><span class="muted small">网络只学习高频损失，不从零重建速度。</span></div></div>
+            <div class="principle"><div class="principle-num">B</div><div><strong>局部、无量纲输入</strong><br><span class="muted small">不依赖固定绝对坐标或单一网格尺度。</span></div></div>
+            <div class="principle"><div class="principle-num">C</div><div><strong>动量零均值投影</strong><br><span class="muted small">网络 correction 不注入额外总线性动量。</span></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="animate" style="--i:6">
+      <div class="sec-head">
+        <div class="sec-num">02</div>
+        <div><div class="section-kicker">System Architecture</div><h2>从独立训练到冻结闭环</h2></div>
+      </div>
+      <div class="ve-card ve-card--elevated ve-card--gold">
+        <div class="ve-card__label">三阶段结构</div>
+        <div class="phase-strip">
+          <div class="phase">
+            <div class="phase-id">PHASE 1</div>
+            <div class="phase-name">Learned P2G</div>
+            <div class="phase-desc">粒子解析速度 → 网格中心速度<br>只训练 Model1 correction</div>
+          </div>
+          <div class="phase-arrow">→</div>
+          <div class="phase">
+            <div class="phase-id">PHASE 2</div>
+            <div class="phase-name">Learned G2P</div>
+            <div class="phase-desc">网格解析速度 → 粒子速度<br>与 Phase 1 独立训练</div>
+          </div>
+          <div class="phase-arrow">→</div>
+          <div class="phase">
+            <div class="phase-id">PHASE 3</div>
+            <div class="phase-name">Frozen Roundtrip</div>
+            <div class="phase-desc">G2P → P2G → G2P<br>固定 checkpoint，纯前向评估</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout"><strong>职责边界：</strong>当前网络只改进 particle-grid transfer。pressure solve、受力、碰撞和粒子推进均不属于 Phase 3 测试内容。</div>
+    </section>
+
+    <section id="p2g" class="animate" style="--i:7">
+      <div class="sec-head">
+        <div class="sec-num">03</div>
+        <div><div class="section-kicker">Phase 1 · Model1</div><h2>Learned P2G：网格速度残差</h2></div>
+      </div>
+      <div class="branch-grid">
+        <div class="ve-card ve-card--navy">
+          <div class="ve-card__label">Feature Path</div>
+          <h3>粒子与邻域信息</h3>
+          <p class="muted small">先执行不推进状态的 PIC P2G→G2P roundtrip，将被 PIC 平滑掉的局部部分显式作为输入。</p>
+          <div class="equation equation--blue">\[
+            e_p=\frac{u_p-v_p^{\mathrm{PIC\ roundtrip}}}{u_0}.
+          \]</div>
+          <div class="branch-flow">
+            <div class="flow-step" data-step="01">7 维 particle feature：cell offset、速度、roundtrip residual、密度误差</div>
+            <div class="flow-step" data-step="02">7 维 edge feature：相对位置、速度、residual 与密度差</div>
+            <div class="flow-step" data-step="03">Warp kernel 内按 B-spline 权重聚合邻域 latent</div>
+            <div class="flow-step" data-step="04">组成 35 维 payload 并 scatter 到网格</div>
+          </div>
+        </div>
+        <div class="ve-card ve-card--gold">
+          <div class="ve-card__label">Decoder &amp; Constraint</div>
+          <h3>Grid decoder 输出 correction</h3>
+          <p class="muted small">最后一层零初始化，使用 tanh 限幅；随后减去网格质量加权均值。</p>
+          <div class="network" aria-label="P2G decoder network">
+            <div class="layer">35</div><div class="layer-arrow">→</div>
+            <div class="layer">32</div><div class="layer-arrow">→</div>
+            <div class="layer">32</div><div class="layer-arrow">→</div>
+            <div class="layer">2</div>
+          </div>
+          <div class="equation">\[
+            \overline{\delta u}
+            =\frac{\sum_g m_g\delta u_g^{\mathrm{raw}}}
+            {\sum_g m_g+\varepsilon},
+            \qquad
+            \delta u_g=\delta u_g^{\mathrm{raw}}-\overline{\delta u}.
+          \]</div>
+          <div class="equation equation--green">\[
+            u_g^{M1}=u_g^{\mathrm{PIC}}+\delta u_g.
+          \]</div>
+          <p class="muted small">输出位于 cell center；两个速度分量共用同一组质量与插值权重。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="g2p" class="animate" style="--i:8">
+      <div class="sec-head">
+        <div class="sec-num">04</div>
+        <div><div class="section-kicker">Phase 2 · Model1</div><h2>Learned G2P：粒子速度残差</h2></div>
+      </div>
+      <div class="branch-grid">
+        <div class="ve-card ve-card--navy">
+          <div class="ve-card__label">Feature Path</div>
+          <h3>网格与 8 邻域信息</h3>
+          <p class="muted small">标准 PIC G2P 后立即 P2G 回网格，构造 grid roundtrip residual；速度梯度使用周期中心差分。</p>
+          <div class="equation equation--blue">\[
+            e_g=\frac{u_g-u_g^{\mathrm{PIC\ roundtrip}}}{u_0}.
+          \]</div>
+          <div class="branch-flow">
+            <div class="flow-step" data-step="01">9 维 grid feature：速度、residual、密度误差、一阶速度梯度</div>
+            <div class="flow-step" data-step="02">7 维 neighbour feature：8 个周期 Moore 近邻</div>
+            <div class="flow-step" data-step="03">两个 16 维 grid latent 按 B-spline gather 到粒子</div>
+            <div class="flow-step" data-step="04">组成 32 维 particle decoder 输入</div>
+          </div>
+        </div>
+        <div class="ve-card ve-card--green">
+          <div class="ve-card__label">Decoder &amp; Constraint</div>
+          <h3>Particle decoder 输出 correction</h3>
+          <p class="muted small">与 P2G Model1 完全独立，不共享 encoder、decoder 或 checkpoint。</p>
+          <div class="network" aria-label="G2P decoder network">
+            <div class="layer">32</div><div class="layer-arrow">→</div>
+            <div class="layer">32</div><div class="layer-arrow">→</div>
+            <div class="layer">32</div><div class="layer-arrow">→</div>
+            <div class="layer">2</div>
+          </div>
+          <div class="equation equation--green">\[
+            \overline{\delta v}
+            =\frac{\sum_p m_p\delta v_p^{\mathrm{raw}}}
+            {\sum_p m_p+\varepsilon},
+            \qquad
+            \delta v_p=\delta v_p^{\mathrm{raw}}-\overline{\delta v}.
+          \]</div>
+          <div class="equation equation--green">\[
+            v_p^{M1}=v_p^{\mathrm{PIC}}+\delta v_p.
+          \]</div>
+          <p class="muted small">残差限幅为 \(u_0\tanh(\cdot)\)，并保持粒子总线性动量。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="training" class="animate" style="--i:9">
+      <div class="sec-head">
+        <div class="sec-num">05</div>
+        <div><div class="section-kicker">Training Definition</div><h2>训练：解析监督、单步解耦</h2></div>
+      </div>
+      <div class="train-layout">
+        <div class="ve-card ve-card--recessed">
+          <div class="ve-card__label">Data Distribution</div>
+          <ul class="spec-list">
+            <li>二维单位周期域 \(\Omega=[0,1)^2\)</li>
+            <li>训练网格：32 / 40 / 48 / 56 / 64 / 72</li>
+            <li>每个 \(i\times i\) 网格使用 \(4i^2\) 个粒子</li>
+            <li>每种分辨率 16 组周期抖动点集</li>
+            <li>8 个 Fourier mode：4 低频 + 4 高频</li>
+            <li>速度 RMS 由 \(256^2\) 解析网格归一化到 \(u_0=1\)</li>
+          </ul>
+        </div>
+        <div class="branch-grid">
+          <div class="ve-card ve-card--navy">
+            <div class="ve-card__label">P2G Training</div>
+            <h3>粒子 → 网格</h3>
+            <p class="small muted">同一解析 Fourier 场在粒子位置作为输入，在网格中心作为 target。只执行一次 Learned P2G。</p>
+            <div class="equation equation--blue">\[
+              \mathcal L_{P2G}
+              =\frac{\sum_g m_g
+              \left\|(u_g^{M1}-u_g^T)/u_0\right\|_2^2}
+              {\sum_g m_g+\varepsilon}.
+            \]</div>
+            <div class="checkpoint">model1_19400.npz<br>formal evaluation checkpoint</div>
+          </div>
+          <div class="ve-card ve-card--green">
+            <div class="ve-card__label">G2P Training</div>
+            <h3>网格 → 粒子</h3>
+            <p class="small muted">解析网格中心速度作为输入，解析粒子速度作为 target。不读取 Phase 1 checkpoint。</p>
+            <div class="equation equation--green">\[
+              \mathcal L_{G2P}
+              =\frac{1}{N_p}\sum_p
+              \left\|\frac{v_p^{M1}-v_p^T}{u_0}\right\|_2^2.
+            \]</div>
+            <div class="checkpoint">model1_8000.npz<br>formal evaluation checkpoint</div>
+          </div>
+        </div>
+      </div>
+      <div class="ve-card" style="margin-top:16px">
+        <div class="ve-card__label">Shared Optimization</div>
+        <div class="schedule">
+          <div class="schedule-step"><div class="schedule-range">UPDATE 1–3000</div><div class="schedule-lr">1×10⁻³</div></div>
+          <div class="schedule-step"><div class="schedule-range">UPDATE 3001–4500</div><div class="schedule-lr">3×10⁻⁴</div></div>
+          <div class="schedule-step"><div class="schedule-range">UPDATE 4501+</div><div class="schedule-lr">1×10⁻⁴</div></div>
+        </div>
+        <p class="muted small" style="margin:12px 0 0">Batch size 4 · AdamW · weight decay 10⁻⁵ · gradient norm clip 1.0 · CUDA batch parallel</p>
+      </div>
+    </section>
+
+    <section id="module-test" class="animate" style="--i:10">
+      <div class="sec-head">
+        <div class="sec-num">06</div>
+        <div><div class="section-kicker">Module Evaluation</div><h2>单模块测试</h2></div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-scroll">
+          <table>
+            <caption>IID / Fourier OOD 各 128 样本；测试网格 44、52、60、72，其中前三种训练未见。</caption>
+            <thead>
+              <tr><th>模块</th><th>数据集</th><th class="num">PIC 误差</th><th class="num">Model1 误差</th><th class="num">相对改善</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>P2G</td><td>IID</td><td class="num">1.84067895×10⁻³</td><td class="num method-learned">1.49449594×10⁻⁵</td><td class="num improve">99.08%</td></tr>
+              <tr><td>P2G</td><td>Fourier OOD</td><td class="num">3.30127211×10⁻³</td><td class="num method-learned">1.13961556×10⁻⁴</td><td class="num improve">97.65%</td></tr>
+              <tr><td>G2P</td><td>IID</td><td class="num">1.83149056×10⁻³</td><td class="num method-learned">4.37463364×10⁻⁵</td><td class="num improve">98.02%</td></tr>
+              <tr><td>G2P</td><td>Fourier OOD</td><td class="num">3.34559437×10⁻³</td><td class="num method-learned">3.82794592×10⁻⁴</td><td class="num improve">91.97%</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="callout"><strong>泛化观察：</strong>两个 Model1 在训练未见网格分辨率与高频 OOD 上仍显著优于 PIC；主要困难集中在低分辨率、高频场景。</div>
+    </section>
+
+    <section id="chain-test" class="animate" style="--i:11">
+      <div class="sec-head">
+        <div class="sec-num">07</div>
+        <div><div class="section-kicker">Phase 3 · Frozen Evaluation</div><h2>完整传递链测试</h2></div>
+      </div>
+      <div class="chain" aria-label="G2P P2G G2P transfer chain">
+        <div class="chain-step"><div class="chain-symbol">\(u_g^0\)</div><div class="chain-label">解析初始网格速度</div></div>
+        <div class="chain-arrow">G2P →</div>
+        <div class="chain-step"><div class="chain-symbol">\(v_p^1\)</div><div class="chain-label">第一次粒子速度</div></div>
+        <div class="chain-arrow">P2G →</div>
+        <div class="chain-step"><div class="chain-symbol">\(u_g^1\rightarrow v_p^2\)</div><div class="chain-label">网格 roundtrip 与第二次 G2P</div></div>
+      </div>
+      <div class="metric-grid" aria-label="Phase 3 误差指标">
+        <div class="metric-formula">
+          <div class="metric-formula__label">第一次 G2P</div>
+          \[
+            E_{G2P}^{(1)}=\frac{1}{N_p}\sum_p
+            \left\|\frac{v_p^1-v_p^T}{u_0}\right\|_2^2
+          \]
+        </div>
+        <div class="metric-formula">
+          <div class="metric-formula__label">P2G roundtrip</div>
+          \[
+            E_{P2G}^{(2)}=
+            \frac{\sum_g m_g\left\|(u_g^1-u_g^0)/u_0\right\|_2^2}
+            {\sum_gm_g+\varepsilon}
+          \]
+        </div>
+        <div class="metric-formula">
+          <div class="metric-formula__label">第二次 G2P</div>
+          \[
+            E_{G2P}^{(3)}=\frac{1}{N_p}\sum_p
+            \left\|\frac{v_p^2-v_p^T}{u_0}\right\|_2^2
+          \]
+        </div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-scroll">
+          <table>
+            <caption>IID / Fourier OOD 各 288 样本；九种网格分辨率平均。P2G 使用 Model1@19400，G2P 使用 Model1@8000。</caption>
+            <thead>
+              <tr><th>数据集</th><th>方法</th><th class="num">第一次 G2P</th><th class="num">P2G roundtrip</th><th class="num">第二次 G2P</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>IID</td><td>PIC</td><td class="num">3.16455971×10⁻³</td><td class="num">8.62092254×10⁻³</td><td class="num">1.45734791×10⁻²</td></tr>
+              <tr><td>IID</td><td>APIC</td><td class="num">3.16455971×10⁻³</td><td class="num">7.73411566×10⁻⁴</td><td class="num">4.96364043×10⁻³</td></tr>
+              <tr><td>IID</td><td class="method-learned">Learned PG</td><td class="num method-learned">2.28439713×10⁻⁴</td><td class="num method-learned">1.65910401×10⁻⁴</td><td class="num method-learned">4.57923123×10⁻⁴</td></tr>
+              <tr><td>Fourier OOD</td><td>PIC</td><td class="num">5.23832223×10⁻³</td><td class="num">1.00999891×10⁻²</td><td class="num">1.45529936×10⁻²</td></tr>
+              <tr><td>Fourier OOD</td><td>APIC</td><td class="num">5.23832223×10⁻³</td><td class="num">2.05000346×10⁻³</td><td class="num">7.71899827×10⁻³</td></tr>
+              <tr><td>Fourier OOD</td><td class="method-learned">Learned PG</td><td class="num method-learned">1.82763838×10⁻³</td><td class="num method-learned">8.58505304×10⁻⁴</td><td class="num method-learned">2.51927280×10⁻³</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="result-grid">
+        <div class="result-card">
+          <div class="result-title">IID · 相对 PIC 误差下降</div>
+          <div class="bar-row"><div class="bar-label">第一次 G2P</div><div class="bar-track"><div class="bar-fill" style="width:92.78%"></div></div><div class="bar-value">92.78%</div></div>
+          <div class="bar-row"><div class="bar-label">P2G roundtrip</div><div class="bar-track"><div class="bar-fill" style="width:98.08%"></div></div><div class="bar-value">98.08%</div></div>
+          <div class="bar-row"><div class="bar-label">第二次 G2P</div><div class="bar-track"><div class="bar-fill" style="width:96.86%"></div></div><div class="bar-value">96.86%</div></div>
+        </div>
+        <div class="result-card">
+          <div class="result-title">Fourier OOD · 相对 PIC 误差下降</div>
+          <div class="bar-row"><div class="bar-label">第一次 G2P</div><div class="bar-track"><div class="bar-fill" style="width:65.11%"></div></div><div class="bar-value">65.11%</div></div>
+          <div class="bar-row"><div class="bar-label">P2G roundtrip</div><div class="bar-track"><div class="bar-fill" style="width:91.50%"></div></div><div class="bar-value">91.50%</div></div>
+          <div class="bar-row"><div class="bar-label">第二次 G2P</div><div class="bar-track"><div class="bar-fill" style="width:82.69%"></div></div><div class="bar-value">82.69%</div></div>
+        </div>
+      </div>
+
+      <div class="callout"><strong>与 PolyPIC-2 的取舍：</strong>PolyPIC-2 在非病态样本上的 P2G roundtrip 更精确，但 288 个样本中有 136 个无法安全求解。Learned PG 全样本可用，并在相同有效子集上的最终粒子误差低 42.58%（IID）与 10.84%（OOD）。</div>
+    </section>
+
+    <section id="limits" class="animate" style="--i:12">
+      <div class="sec-head">
+        <div class="sec-num">08</div>
+        <div><div class="section-kicker">Findings &amp; Boundary</div><h2>结论与当前边界</h2></div>
+      </div>
+      <div class="conclusion-grid">
+        <div class="conclusion"><div class="conclusion-num">01</div><div class="conclusion-text">P2G 与 G2P Model1 都能恢复 PIC 丢失的局部速度信息。</div></div>
+        <div class="conclusion"><div class="conclusion-num">02</div><div class="conclusion-text">冻结串联后，完整 transfer 链在 IID 与 OOD 上优于 PIC、APIC。</div></div>
+        <div class="conclusion"><div class="conclusion-num">03</div><div class="conclusion-text">在 44、52、60 三种训练未见分辨率上仍保持优势。</div></div>
+        <div class="conclusion"><div class="conclusion-num">04</div><div class="conclusion-text">低分辨率高频场景仍是主要误差来源，应扩展训练频谱。</div></div>
+        <div class="conclusion"><div class="conclusion-num">05</div><div class="conclusion-text">现有结果证明 transfer 精度，不等价于完整流体模拟的长期稳定性。</div></div>
+      </div>
+      <div class="callout callout--limit"><strong>下一项关键验证：</strong>加入 pressure solve、受力和粒子推进，测试 4 / 8 / 16 步真实动力学 rollout；重点观察能量、散度、涡量和密度误差是否随时间累积。</div>
+    </section>
+
+    <footer>
+      SOURCE · report.md · diff/phase1 · diff/phase2 · diff/phase3/eval.md<br>
+      CONFIG · Phase 1 Model1@19400 · Phase 2 Model1@8000 · Warp CUDA · TEST_SEED=2
+    </footer>
+  </main>
+</div>
+
+<script>
+(function() {
+  const toc=document.getElementById('toc');
+  const links=[...toc.querySelectorAll('a')];
+  const sections=links.map(link => ({
+    link,
+    el:document.getElementById(link.getAttribute('href').slice(1))
+  })).filter(item => item.el);
+
+  const observer=new IntersectionObserver(entries => {
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) return;
+      links.forEach(link => link.classList.remove('active'));
+      const match=sections.find(item => item.el===entry.target);
+      if (match) {
+        match.link.classList.add('active');
+        if (window.innerWidth<=1120) {
+          match.link.scrollIntoView({behavior:'smooth',block:'nearest',inline:'center'});
+        }
+      }
+    });
+  },{rootMargin:'-10% 0px -78% 0px'});
+
+  sections.forEach(item => observer.observe(item.el));
+  links.forEach(link => link.addEventListener('click',event => {
+    event.preventDefault();
+    const target=document.getElementById(link.getAttribute('href').slice(1));
+    if (target) {
+      target.scrollIntoView({behavior:'smooth',block:'start'});
+      history.replaceState(null,'','#'+target.id);
+    }
+  }));
+})();
+</script>
+</body>
+</html>

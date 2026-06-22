@@ -46,7 +46,7 @@ Learned PG只使用以下一组模型，不测试其他Phase 1/Phase 2组合：
 
 | transfer | 模型 | checkpoint | 作用 |
 | --- | --- | --- | --- |
-| Learned P2G | Phase 1 Model1 | `outputs/phase1_new/checkpoints/model1_10000.npz` | 由粒子状态生成grid center速度 |
+| Learned P2G | Phase 1 Model1 | `outputs/phase1_new/checkpoints/model1_19400.npz` | 由粒子状态生成grid center速度 |
 | Learned G2P | Phase 2 Model1 | `outputs/phase2/checkpoints/model1_8000.npz` | 由grid center速度生成粒子速度 |
 
 两个checkpoint在Phase 3中全部冻结。Phase 1与Phase 2各自的encoder和decoder都从对应checkpoint恢复，不能只加载decoder，也不能在Phase 3中继续优化。
@@ -279,7 +279,7 @@ $$
 Learned PG固定执行：
 
 1. 使用Phase 2 Model1@8000对精确grid速度$u_g^0$执行Learned G2P，得到$v_p^1$；
-2. 使用Phase 1 Model1@10000对$v_p^1$执行Learned P2G，得到$u_g^1$；
+2. 使用Phase 1 Model1@19400对$v_p^1$执行Learned P2G，得到$u_g^1$；
 3. 再次使用同一个Phase 2 Model1@8000对$u_g^1$执行Learned G2P，得到$v_p^2$。
 
 即
