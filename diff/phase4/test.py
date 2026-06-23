@@ -27,7 +27,7 @@ from diff.phase3 import model1 as pic_model
 from diff.phase3 import model2 as apic_model
 from diff.phase3 import model3 as polypic_model
 from diff.phase3 import model4 as learned_model
-from diff.phase4 import model1 as phase4_model1
+from diff.phase4 import model2 as phase4_model2
 from diff.phase4 import train as phase4_train
 
 
@@ -47,8 +47,10 @@ POLYPIC_RANK_TOLERANCE=1.0e-5
 POLYPIC_CONDITION_RATIO_MIN=1.0e-5
 POLYNOMIAL_ERROR_TOLERANCE=2.0e-4
 PHASE4_CHECKPOINT=os.path.join(
-    ROOT_DIR,"outputs","phase4","checkpoints","model1_32500.npz"
+    ROOT_DIR,"outputs","phase4","checkpoints","model2_47200.npz"
 )
+PHASE4_MODEL_NAME="model2"
+PHASE4_EXPECTED_UPDATE=47200
 PHASE2_CHECKPOINT=os.path.join(
     ROOT_DIR,"outputs","phase2","checkpoints","model1_8000.npz"
 )
@@ -396,13 +398,15 @@ class FrozenPhase4LearnedPG:
     def __init__(self,device):
         self.device=wp.get_device(device)
         self.p2g_encoder=phase4_train.FeatureEncoder(
-            self.device,phase4_train.TRAIN_SEED+10
+            self.device,phase4_train.TRAIN_SEED+10,
+            phase4_train.edge_feature_dim_for_model(PHASE4_MODEL_NAME)
         )
-        self.p2g_model=phase4_model1.Model1(
+        self.p2g_model=phase4_model2.Model2(
             phase4_train.MLP,self.device,phase4_train.TRAIN_SEED+1000
         )
         load_checkpoint(
-            PHASE4_CHECKPOINT,self.p2g_encoder,self.p2g_model,32500
+            PHASE4_CHECKPOINT,self.p2g_encoder,self.p2g_model,
+            PHASE4_EXPECTED_UPDATE
         )
         self.g2p_encoder=phase2_train.FeatureEncoder(
             self.device,phase2_train.TRAIN_SEED+10
@@ -951,6 +955,8 @@ def main(sample_count=TEST_SAMPLE_COUNT):
             "grid_resolutions":TEST_GRID_RESOLUTIONS,
             "polypic_condition_ratio_min":POLYPIC_CONDITION_RATIO_MIN,
             "phase4_checkpoint":PHASE4_CHECKPOINT,
+            "phase4_model":PHASE4_MODEL_NAME,
+            "phase4_expected_update":PHASE4_EXPECTED_UPDATE,
             "phase2_checkpoint":PHASE2_CHECKPOINT,
         },
         "polypic_reconstruction":reconstruction,

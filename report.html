@@ -722,7 +722,8 @@
     <a href="#module-test">06 · 单模块测试</a>
     <a href="#chain-test">07 · 完整链测试</a>
     <a href="#limits">08 · 结论与边界</a>
-    <a href="#directions">09 · 成果与方向</a>
+    <a href="#p2g-model-test">09 · P2G模型测试</a>
+    <a href="#directions">10 · 成果与方向</a>
   </nav>
 
   <main class="main">
@@ -733,7 +734,7 @@
       <div class="hero-meta">
         <span class="tag tag--gold">NVIDIA Warp</span>
         <span class="tag">cell-centered grid</span>
-        <span class="tag">Model1 only</span>
+        <span class="tag">P2G Model1 / Model2</span>
         <span class="tag">P2G @ 19400</span>
         <span class="tag">G2P @ 8000</span>
       </div>
@@ -1094,9 +1095,55 @@
       <div class="callout callout--limit"><strong>下一项关键验证：</strong>加入 pressure solve、受力和粒子推进，测试 4 / 8 / 16 步真实动力学 rollout；重点观察能量、散度、涡量和密度误差是否随时间累积。</div>
     </section>
 
-    <section id="directions" class="animate" style="--i:13">
+    <section id="p2g-model-test" class="animate" style="--i:13">
       <div class="sec-head">
         <div class="sec-num">09</div>
+        <div><div class="section-kicker">P2G Model Evaluation</div><h2>P2G模型测试</h2></div>
+      </div>
+      <div class="branch-grid">
+        <div class="ve-card ve-card--navy">
+          <div class="ve-card__label">Model1 · 局部速度梯度</div>
+          <h3>把particle feature从7维扩展到11维</h3>
+          <p class="muted small">Phase4 Model1在原有offset、速度、roundtrip residual和密度误差后，追加由邻域粒子加权最小二乘重建的一阶速度梯度 \(G_p\)。edge encoder仍保留原7维输入，grid decoder仍输出质量投影后的网格速度残差。</p>
+          <div class="equation equation--blue">\[
+            f_p=[f_p^{base},G_{xx},G_{xy},G_{yx},G_{yy}]\in\mathbb R^{11}.
+          \]</div>
+          <div class="checkpoint">Phase4 Model1@32500<br>particle gradient feature only</div>
+        </div>
+        <div class="ve-card ve-card--gold">
+          <div class="ve-card__label">Model2 · gradient-aware edge</div>
+          <h3>把edge feature也从7维扩展到11维</h3>
+          <p class="muted small">Phase4 Model2保留Model1的11维particle feature，并在每条粒子邻接边中加入中心粒子与邻居粒子的局部梯度差 \(\Delta G_{pq}\)。这使edge context知道邻域内速度梯度的相对变化。</p>
+          <div class="equation">\[
+            \zeta_{pq}=[\zeta_{pq}^{base},G_p-G_q]\in\mathbb R^{11}.
+          \]</div>
+          <div class="checkpoint">Phase4 Model2@47200<br>gradient particle + gradient edge</div>
+        </div>
+      </div>
+      <div class="table-wrap" style="margin-top:16px">
+        <div class="table-scroll">
+          <table>
+            <caption>严格配对在PolyPIC-2有效子集上，只看P2G roundtrip误差；数值越低越好。</caption>
+            <thead>
+              <tr><th>数据集</th><th>方法</th><th class="num">P2G roundtrip</th><th class="num">相对PolyPIC-2</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>IID</td><td class="method-poly">PolyPIC-2</td><td class="num">4.45178081×10⁻⁵</td><td class="num">1.00×</td></tr>
+              <tr><td>IID</td><td>Phase4 Model1@32500</td><td class="num">1.90037606×10⁻⁴</td><td class="num">4.27×</td></tr>
+              <tr><td>IID</td><td class="method-learned">Phase4 Model2@47200</td><td class="num method-learned">1.83746109×10⁻⁴</td><td class="num">4.13×</td></tr>
+              <tr><td>Fourier OOD</td><td class="method-poly">PolyPIC-2</td><td class="num">1.86028483×10⁻⁴</td><td class="num">1.00×</td></tr>
+              <tr><td>Fourier OOD</td><td>Phase4 Model1@32500</td><td class="num">8.47061968×10⁻⁴</td><td class="num">4.55×</td></tr>
+              <tr><td>Fourier OOD</td><td class="method-learned">Phase4 Model2@47200</td><td class="num method-learned">8.21706839×10⁻⁴</td><td class="num">4.42×</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="callout callout--limit"><strong>阶段判断：</strong>Model2比Model1略好，但在PolyPIC-2可解样本上，P2G roundtrip仍是PolyPIC-2的4.13倍（IID）和4.42倍（Fourier OOD）。继续只让P2G输出网格速度残差，短期内看不到超过PolyPIC-2的证据。</div>
+    </section>
+
+    <section id="directions" class="animate" style="--i:14">
+      <div class="sec-head">
+        <div class="sec-num">10</div>
         <div><div class="section-kicker">Outcomes &amp; Roadmap</div><h2>核心成果与发展方向</h2></div>
       </div>
       <div class="direction-grid">
@@ -1105,29 +1152,30 @@
           <ol class="direction-list">
             <li>在训练未见网格与极高频 Fourier OOD 两个维度上，Learned PG 仍保持明显泛化优势。</li>
             <li>Learned G2P 性能最强，8000 updates 已收敛，相比传统 transfer 的粒子速度误差显著降低。</li>
-            <li>Learned P2G 改进更慢：Model1 从 10k 到 20k 的 IID 误差再降 3.32%，OOD 仅降 0.19%</li>
+            <li>Phase4 P2G的两种梯度增强模型仍未超过PolyPIC-2，说明当前瓶颈不只是输入特征不足。</li>
           </ol>
         </div>
         <div class="ve-card ve-card--gold">
           <div class="ve-card__label">下一步计划</div>
           <ol class="direction-list">
-            <li>尝试更多 P2G 模型，在输入中加入由近邻还原的一阶速度梯度。</li>
-            <li>以高精度网格 + APIC 作为 teacher，在低精度网格上多步联合训练 P2G 与 G2P，同时明确不能突破 Nyquist 极限。</li>
+            <li>把学习重点转向G2P：不再只输出粒子速度残差，而是直接输出APIC所需的affine matrix。</li>
+            <li>进一步扩展到二阶局部结构，让G2P输出PolyPIC/Hessian形式的高阶系数。</li>
+            <li>P2G阶段仍使用APIC或PolyPIC的解析形式，把G2P预测出的局部状态稳定地送回网格。</li>
           </ol>
         </div>
         <div class="ve-card ve-card--green">
           <div class="ve-card__label">可能发展方向</div>
           <ol class="direction-list">
-            <li>若 P2G 继续没有显著改善，可只学习 G2P，并直接输出 affine matrix、附加速度，进一步尝试二阶 Hessian。</li>
-            <li>引入 RNN/LSTM 处理时序累计：初始记忆由当前速度编码，后续每步使用 residual update。</li>
+            <li>先做单步G2P局部状态监督，再进入G2P→APIC/Poly P2G→G2P闭环测试。</li>
+            <li>在真实rollout中观察affine/Hessian状态是否比速度残差更能控制耗散和长期误差。</li>
           </ol>
         </div>
       </div>
     </section>
 
     <footer>
-      SOURCE · report.md · diff/phase1 · diff/phase2 · diff/phase3/eval.md<br>
-      CONFIG · Phase 1 Model1@19400 · Phase 2 Model1@8000 · Warp CUDA · TEST_SEED=2
+      SOURCE · report.md · diff/phase1 · diff/phase2 · diff/phase3/eval.md · diff/phase4/eval.md<br>
+      CONFIG · Phase 1 Model1@19400 · Phase 2 Model1@8000 · Phase 4 Model2@47200 · Warp CUDA · TEST_SEED=2
     </footer>
   </main>
 </div>
