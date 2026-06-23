@@ -484,11 +484,98 @@
   tbody tr:hover { background: var(--gold-dim); }
   td.num, th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .method-learned { color: var(--green); font-weight: 700; }
+  .method-poly { color: var(--navy); font-weight: 700; }
   .improve { color: var(--green); font: 600 12px var(--font-mono); white-space: nowrap; }
+
+  .paired-result { margin-top: 14px; }
+  .mechanism-observation {
+    position: relative;
+    overflow: hidden;
+    margin-top: 16px;
+    padding: clamp(24px,3vw,36px);
+    border: 1px solid color-mix(in srgb,var(--border) 35%,var(--gold) 65%);
+    border-left: 6px solid var(--gold);
+    background: color-mix(in srgb,var(--surface) 88%,var(--gold) 12%);
+    box-shadow: var(--shadow);
+  }
+  .mechanism-observation::after {
+    content: '';
+    position: absolute;
+    width: 150px;
+    height: 150px;
+    right: -52px;
+    top: -62px;
+    border: 1px solid var(--gold);
+    border-radius: 50%;
+    opacity: .25;
+  }
+  .observation-kicker {
+    color: var(--gold);
+    font: 600 10px/1.4 var(--font-mono);
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+  }
+  .observation-title {
+    max-width: 900px;
+    margin: 10px 0 13px;
+    color: var(--navy);
+    font: 700 clamp(20px,2.5vw,30px)/1.45 var(--font-display);
+  }
+  .observation-copy { max-width: 980px; margin: 0; color: var(--text-dim); font-size: 13px; }
+  .observation-evidence {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 18px;
+  }
+  .observation-stat {
+    min-width: 0;
+    padding: 13px 14px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb,var(--surface) 94%,var(--navy) 6%);
+  }
+  .observation-stat strong { color: var(--navy); font: 600 12px var(--font-mono); }
+  .observation-stat span { display: block; margin-top: 5px; color: var(--text-dim); font-size: 11px; }
+  .observation-boundary {
+    margin-top: 14px;
+    padding-top: 13px;
+    border-top: 1px solid var(--border-strong);
+    color: var(--text-dim);
+    font-size: 11px;
+  }
+  .observation-boundary strong { color: var(--red); }
+
+  .direction-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr 1fr;
+    gap: 16px;
+  }
+  .direction-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    counter-reset: direction;
+  }
+  .direction-list li {
+    counter-increment: direction;
+    position: relative;
+    padding: 11px 0 11px 34px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .direction-list li:last-child { border-bottom: 0; }
+  .direction-list li::before {
+    content: counter(direction, decimal-leading-zero);
+    position: absolute;
+    left: 0;
+    top: 13px;
+    color: var(--gold);
+    font: 600 10px/1.4 var(--font-mono);
+  }
 
   .chain {
     display: grid;
-    grid-template-columns: 1fr 54px 1fr 54px 1fr;
+    grid-template-columns: 1fr 48px 1fr 48px 1fr 48px 1fr;
     gap: 8px;
     align-items: center;
     margin-bottom: 18px;
@@ -557,7 +644,8 @@
   }
 
   .summary-grid > *, .branch-grid > *, .train-layout > *, .result-grid > *, .metric-grid > *,
-  .kpi-grid > *, .phase-strip > *, .chain > *, .conclusion-grid > * { min-width: 0; }
+  .kpi-grid > *, .phase-strip > *, .chain > *, .conclusion-grid > *,
+  .observation-evidence > *, .direction-grid > * { min-width: 0; }
 
   @media (max-width: 1120px) {
     .wrap { grid-template-columns: 1fr; }
@@ -589,8 +677,9 @@
     body { padding-left: 20px; padding-right: 20px; }
     .toc { margin: 0 -20px; padding-left: 20px; padding-right: 20px; }
     .kpi-grid { grid-template-columns: 1fr 1fr; }
-    .summary-grid, .branch-grid, .train-layout, .result-grid { grid-template-columns: 1fr; }
+    .summary-grid, .branch-grid, .train-layout, .result-grid, .direction-grid { grid-template-columns: 1fr; }
     .metric-grid { grid-template-columns: 1fr; }
+    .observation-evidence { grid-template-columns: 1fr; }
     .phase-strip { grid-template-columns: 1fr; }
     .phase-arrow { transform: rotate(90deg); min-height: 22px; }
     .chain { grid-template-columns: 1fr; }
@@ -633,6 +722,7 @@
     <a href="#module-test">06 · 单模块测试</a>
     <a href="#chain-test">07 · 完整链测试</a>
     <a href="#limits">08 · 结论与边界</a>
+    <a href="#directions">09 · 成果与方向</a>
   </nav>
 
   <main class="main">
@@ -905,9 +995,11 @@
       <div class="chain" aria-label="G2P P2G G2P transfer chain">
         <div class="chain-step"><div class="chain-symbol">\(u_g^0\)</div><div class="chain-label">解析初始网格速度</div></div>
         <div class="chain-arrow">G2P →</div>
-        <div class="chain-step"><div class="chain-symbol">\(v_p^1\)</div><div class="chain-label">第一次粒子速度</div></div>
+        <div class="chain-step"><div class="chain-symbol">\(v_p^1\)</div><div class="chain-label">第一次 G2P 粒子速度</div></div>
         <div class="chain-arrow">P2G →</div>
-        <div class="chain-step"><div class="chain-symbol">\(u_g^1\rightarrow v_p^2\)</div><div class="chain-label">网格 roundtrip 与第二次 G2P</div></div>
+        <div class="chain-step"><div class="chain-symbol">\(u_g^1\)</div><div class="chain-label">P2G roundtrip 网格速度</div></div>
+        <div class="chain-arrow">G2P →</div>
+        <div class="chain-step"><div class="chain-symbol">\(v_p^2\)</div><div class="chain-label">第二次 G2P 粒子速度</div></div>
       </div>
       <div class="metric-grid" aria-label="Phase 3 误差指标">
         <div class="metric-formula">
@@ -968,6 +1060,23 @@
       </div>
 
       <div class="callout"><strong>与 PolyPIC-2 的取舍：</strong>PolyPIC-2 在非病态样本上的 P2G roundtrip 更精确，但 288 个样本中有 136 个无法安全求解。Learned PG 全样本可用，并在相同有效子集上的最终粒子误差低 42.58%（IID）与 10.84%（OOD）。</div>
+
+      <div class="table-wrap paired-result">
+        <div class="table-scroll">
+          <table>
+            <caption>严格配对：所有方法都限制在相同的 152 个 PolyPIC-2 有效样本上；三个指标均为误差，越低越好。</caption>
+            <thead>
+              <tr><th>数据集</th><th>方法</th><th class="num">第一次 G2P</th><th class="num">P2G roundtrip</th><th class="num">第二次 G2P</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>IID</td><td class="method-poly">PolyPIC-2</td><td class="num">8.45714538×10⁻⁴</td><td class="num">4.45178091×10⁻⁵</td><td class="num">9.47499517×10⁻⁴</td></tr>
+              <tr><td>IID</td><td class="method-learned">Learned PG</td><td class="num method-learned">2.68837850×10⁻⁴</td><td class="num">2.00797388×10⁻⁴</td><td class="num method-learned">5.44033874×10⁻⁴</td></tr>
+              <tr><td>Fourier OOD</td><td class="method-poly">PolyPIC-2</td><td class="num">2.79654193×10⁻³</td><td class="num">1.86028490×10⁻⁴</td><td class="num">3.02187363×10⁻³</td></tr>
+              <tr><td>Fourier OOD</td><td class="method-learned">Learned PG</td><td class="num method-learned">2.02520027×10⁻³</td><td class="num">8.75007260×10⁻⁴</td><td class="num method-learned">2.69431202×10⁻³</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <section id="limits" class="animate" style="--i:12">
@@ -983,6 +1092,37 @@
         <div class="conclusion"><div class="conclusion-num">05</div><div class="conclusion-text">现有结果证明 transfer 精度，不等价于完整流体模拟的长期稳定性。</div></div>
       </div>
       <div class="callout callout--limit"><strong>下一项关键验证：</strong>加入 pressure solve、受力和粒子推进，测试 4 / 8 / 16 步真实动力学 rollout；重点观察能量、散度、涡量和密度误差是否随时间累积。</div>
+    </section>
+
+    <section id="directions" class="animate" style="--i:13">
+      <div class="sec-head">
+        <div class="sec-num">09</div>
+        <div><div class="section-kicker">Outcomes &amp; Roadmap</div><h2>核心成果与发展方向</h2></div>
+      </div>
+      <div class="direction-grid">
+        <div class="ve-card ve-card--elevated ve-card--navy">
+          <div class="ve-card__label">核心成果</div>
+          <ol class="direction-list">
+            <li>在训练未见网格与极高频 Fourier OOD 两个维度上，Learned PG 仍保持明显泛化优势。</li>
+            <li>Learned G2P 性能最强，8000 updates 已收敛，相比传统 transfer 的粒子速度误差显著降低。</li>
+            <li>Learned P2G 改进更慢：Model1 从 10k 到 20k 的 IID 误差再降 3.32%，OOD 仅降 0.19%</li>
+          </ol>
+        </div>
+        <div class="ve-card ve-card--gold">
+          <div class="ve-card__label">下一步计划</div>
+          <ol class="direction-list">
+            <li>尝试更多 P2G 模型，在输入中加入由近邻还原的一阶速度梯度。</li>
+            <li>以高精度网格 + APIC 作为 teacher，在低精度网格上多步联合训练 P2G 与 G2P，同时明确不能突破 Nyquist 极限。</li>
+          </ol>
+        </div>
+        <div class="ve-card ve-card--green">
+          <div class="ve-card__label">可能发展方向</div>
+          <ol class="direction-list">
+            <li>若 P2G 继续没有显著改善，可只学习 G2P，并直接输出 affine matrix、附加速度，进一步尝试二阶 Hessian。</li>
+            <li>引入 RNN/LSTM 处理时序累计：初始记忆由当前速度编码，后续每步使用 residual update。</li>
+          </ol>
+        </div>
+      </div>
     </section>
 
     <footer>
