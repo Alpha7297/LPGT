@@ -812,14 +812,14 @@
     <div class="toc-title">Contents</div>
     <a href="#summary" class="active">01 · 结论摘要</a>
     <a href="#architecture">02 · 核心结构</a>
-    <a href="#p2g">03 · Learned P2G</a>
-    <a href="#g2p">04 · Learned G2P</a>
+    <a href="#p2g">03 · P2G 网格残差</a>
+    <a href="#g2p">04 · G2P 粒子残差</a>
     <a href="#training">05 · 训练设置</a>
     <a href="#module-test">06 · 单模块测试</a>
     <a href="#chain-test">07 · 完整链测试</a>
     <a href="#limits">08 · 结论与边界</a>
-    <a href="#p2g-model-test">09 · P2G模型测试</a>
-    <a href="#phase5-discoveries">10 · Phase 5新发现</a>
+    <a href="#p2g-model-test">09 · P2G 扩维测试</a>
+    <a href="#phase5-discoveries">10 · 高阶状态证据</a>
     <a href="#directions">11 · 成果与方向</a>
   </nav>
 
@@ -834,7 +834,7 @@
         <span class="tag">P2G Model1 / Model2</span>
         <span class="tag">P2G @ 19400</span>
         <span class="tag">G2P @ 8000</span>
-        <span class="tag">Phase 5 · stable high-order G2P</span>
+        <span class="tag">Phase 5 · controlled high-order evidence</span>
       </div>
     </header>
 
@@ -894,7 +894,7 @@
         <div><div class="section-kicker">System Architecture</div><h2>从独立训练到冻结闭环</h2></div>
       </div>
       <div class="ve-card ve-card--elevated ve-card--gold">
-        <div class="ve-card__label">三阶段结构</div>
+        <div class="ve-card__label">三段结构</div>
         <div class="phase-strip">
           <div class="phase">
             <div class="phase-id">PHASE 1</div>
@@ -905,7 +905,7 @@
           <div class="phase">
             <div class="phase-id">PHASE 2</div>
             <div class="phase-name">Learned G2P</div>
-            <div class="phase-desc">网格解析速度 → 粒子速度<br>与 Phase 1 独立训练</div>
+            <div class="phase-desc">网格解析速度 → 粒子速度<br>与 P2G 模块独立训练</div>
           </div>
           <div class="phase-arrow">→</div>
           <div class="phase">
@@ -915,13 +915,13 @@
           </div>
         </div>
       </div>
-      <div class="callout"><strong>职责边界：</strong>当前网络只改进 particle-grid transfer。pressure solve、受力、碰撞和粒子推进均不属于 Phase 3 测试内容。</div>
+      <div class="callout"><strong>职责边界：</strong>当前网络只改进 particle-grid transfer。pressure solve、受力、碰撞和粒子推进均不属于本轮完整链测试内容。</div>
     </section>
 
     <section id="p2g" class="animate" style="--i:7">
       <div class="sec-head">
         <div class="sec-num">03</div>
-        <div><div class="section-kicker">Phase 1 · Model1</div><h2>Learned P2G：网格速度残差</h2></div>
+        <div><div class="section-kicker">Phase 1 · Model1</div><h2>P2G 网格速度残差</h2></div>
       </div>
       <div class="branch-grid">
         <div class="ve-card ve-card--navy">
@@ -966,7 +966,7 @@
     <section id="g2p" class="animate" style="--i:8">
       <div class="sec-head">
         <div class="sec-num">04</div>
-        <div><div class="section-kicker">Phase 2 · Model1</div><h2>Learned G2P：粒子速度残差</h2></div>
+        <div><div class="section-kicker">Phase 2 · Model1</div><h2>G2P 粒子速度残差</h2></div>
       </div>
       <div class="branch-grid">
         <div class="ve-card ve-card--navy">
@@ -1041,7 +1041,7 @@
           <div class="ve-card ve-card--green">
             <div class="ve-card__label">G2P Training</div>
             <h3>网格 → 粒子</h3>
-            <p class="small muted">解析网格中心速度作为输入，解析粒子速度作为 target。不读取 Phase 1 checkpoint。</p>
+            <p class="small muted">解析网格中心速度作为输入，解析粒子速度作为 target。不读取 P2G checkpoint。</p>
             <div class="equation equation--green">\[
               \mathcal L_{G2P}
               =\frac{1}{N_p}\sum_p
@@ -1100,7 +1100,7 @@
         <div class="chain-arrow">G2P →</div>
         <div class="chain-step"><div class="chain-symbol">\(v_p^2\)</div><div class="chain-label">第二次 G2P 粒子速度</div></div>
       </div>
-      <div class="metric-grid" aria-label="Phase 3 误差指标">
+      <div class="metric-grid" aria-label="完整链误差指标">
         <div class="metric-formula">
           <div class="metric-formula__label">第一次 G2P</div>
           \[
@@ -1196,26 +1196,26 @@
     <section id="p2g-model-test" class="animate" style="--i:13">
       <div class="sec-head">
         <div class="sec-num">09</div>
-        <div><div class="section-kicker">P2G Model Evaluation</div><h2>P2G模型测试</h2></div>
+        <div><div class="section-kicker">Phase 4 · P2G Model Evaluation</div><h2>P2G 扩维模型测试</h2></div>
       </div>
       <div class="branch-grid">
         <div class="ve-card ve-card--navy">
           <div class="ve-card__label">Model1 · 局部速度梯度</div>
           <h3>把particle feature从7维扩展到11维</h3>
-          <p class="muted small">Phase4 Model1在原有offset、速度、roundtrip residual和密度误差后，追加由邻域粒子加权最小二乘重建的一阶速度梯度 \(G_p\)。edge encoder仍保留原7维输入，grid decoder仍输出质量投影后的网格速度残差。</p>
+          <p class="muted small">Model1在原有offset、速度、roundtrip residual和密度误差后，追加由邻域粒子加权最小二乘重建的一阶速度梯度 \(G_p\)。edge encoder仍保留原7维输入，grid decoder仍输出质量投影后的网格速度残差。</p>
           <div class="equation equation--blue">\[
             f_p=[f_p^{base},G_{xx},G_{xy},G_{yx},G_{yy}]\in\mathbb R^{11}.
           \]</div>
-          <div class="checkpoint">Phase4 Model1@32500<br>particle gradient feature only</div>
+          <div class="checkpoint">Phase 4 · Model1@32500<br>particle gradient feature only</div>
         </div>
         <div class="ve-card ve-card--gold">
           <div class="ve-card__label">Model2 · gradient-aware edge</div>
           <h3>把edge feature也从7维扩展到11维</h3>
-          <p class="muted small">Phase4 Model2保留Model1的11维particle feature，并在每条粒子邻接边中加入中心粒子与邻居粒子的局部梯度差 \(\Delta G_{pq}\)。这使edge context知道邻域内速度梯度的相对变化。</p>
+          <p class="muted small">Model2保留Model1的11维particle feature，并在每条粒子邻接边中加入中心粒子与邻居粒子的局部梯度差 \(\Delta G_{pq}\)。这使edge context知道邻域内速度梯度的相对变化。</p>
           <div class="equation">\[
             \zeta_{pq}=[\zeta_{pq}^{base},G_p-G_q]\in\mathbb R^{11}.
           \]</div>
-          <div class="checkpoint">Phase4 Model2@47200<br>gradient particle + gradient edge</div>
+          <div class="checkpoint">Phase 4 · Model2@47200<br>gradient particle + gradient edge</div>
         </div>
       </div>
       <div class="table-wrap" style="margin-top:16px">
@@ -1227,31 +1227,31 @@
             </thead>
             <tbody>
               <tr><td>IID</td><td class="method-poly">PolyPIC-2</td><td class="num">4.45178081×10⁻⁵</td><td class="num">1.00×</td></tr>
-              <tr><td>IID</td><td>Phase4 Model1@32500</td><td class="num">1.90037606×10⁻⁴</td><td class="num">4.27×</td></tr>
-              <tr><td>IID</td><td class="method-learned">Phase4 Model2@47200</td><td class="num method-learned">1.83746109×10⁻⁴</td><td class="num">4.13×</td></tr>
+              <tr><td>IID</td><td>Phase 4 · Model1@32500</td><td class="num">1.90037606×10⁻⁴</td><td class="num">4.27×</td></tr>
+              <tr><td>IID</td><td class="method-learned">Phase 4 · Model2@47200</td><td class="num method-learned">1.83746109×10⁻⁴</td><td class="num">4.13×</td></tr>
               <tr><td>Fourier OOD</td><td class="method-poly">PolyPIC-2</td><td class="num">1.86028483×10⁻⁴</td><td class="num">1.00×</td></tr>
-              <tr><td>Fourier OOD</td><td>Phase4 Model1@32500</td><td class="num">8.47061968×10⁻⁴</td><td class="num">4.55×</td></tr>
-              <tr><td>Fourier OOD</td><td class="method-learned">Phase4 Model2@47200</td><td class="num method-learned">8.21706839×10⁻⁴</td><td class="num">4.42×</td></tr>
+              <tr><td>Fourier OOD</td><td>Phase 4 · Model1@32500</td><td class="num">8.47061968×10⁻⁴</td><td class="num">4.55×</td></tr>
+              <tr><td>Fourier OOD</td><td class="method-learned">Phase 4 · Model2@47200</td><td class="num method-learned">8.21706839×10⁻⁴</td><td class="num">4.42×</td></tr>
             </tbody>
           </table>
         </div>
       </div>
-      <div class="callout callout--limit"><strong>阶段判断：</strong>Model2比Model1略好，但在PolyPIC-2可解样本上，P2G roundtrip仍是PolyPIC-2的4.13倍（IID）和4.42倍（Fourier OOD）。继续只让P2G输出网格速度残差，短期内看不到超过PolyPIC-2的证据。</div>
+      <div class="callout callout--limit"><strong>当前判断：</strong>Model2比Model1略好，但在PolyPIC-2可解样本上，P2G roundtrip仍是PolyPIC-2的4.13倍（IID）和4.42倍（Fourier OOD）。继续只让P2G输出网格速度残差，短期内看不到超过PolyPIC-2的证据。</div>
     </section>
 
     <section id="phase5-discoveries" class="animate" style="--i:14">
       <div class="sec-head">
         <div class="sec-num">10</div>
-        <div><div class="section-kicker">Phase 5 · Controlled Evidence</div><h2>Phase 5新发现：从扩维转向稳定高阶Roundtrip</h2></div>
+        <div><div class="section-kicker">Phase 5 · Controlled Evidence</div><h2>从扩维转向稳定高阶 Roundtrip</h2></div>
       </div>
 
       <div class="phase5-thesis">
         <div class="observation-kicker">Research Thesis</div>
-        <h3>当前瓶颈不是P2G缺少表达能力，而是G2P难以稳定恢复高阶粒子状态</h3>
-        <p>Phase 3到Phase 5的受控实验共同表明：二阶粒子状态一旦可辨识，解析P2G可以获得数量级优势；但高阶G2P受局部矩阵条件数限制。Learned transfer的价值也不应只用单次点值误差描述，它输出的中间状态与后续投影之间存在可测量的误差补偿。</p>
+        <h3>传统方法瓶颈瓶颈不是P2G缺少表达能力，而是G2P难以稳定恢复高阶粒子状态</h3>
+        <p>完整链、扩维和高阶受控实验共同表明：二阶粒子状态一旦可辨识，解析P2G可以获得数量级优势；但高阶G2P受局部矩阵条件数限制。Learned transfer的价值也不应只用单次点值误差描述，它输出的中间状态与后续投影之间存在可测量的误差补偿。</p>
       </div>
 
-      <div class="phase5-kpis" aria-label="Phase 5关键证据">
+      <div class="phase5-kpis" aria-label="高阶受控关键证据">
         <div class="phase5-kpi">
           <div class="phase5-kpi__value">19.06×</div>
           <div class="phase5-kpi__label">IID有效集 · APIC/PolyPIC-2 P2G误差比</div>
@@ -1404,7 +1404,7 @@
           <div class="ve-card__label">下一步计划</div>
           <ol class="direction-list">
             <li>在交错网格速度布局上重新训练P2G与G2P模型，并在相同数据、分辨率和误差指标下，将Learned方法与传统方法进行严格对比。</li>
-            <li>让G2P直接输出APIC affine matrix与二阶Hessian，由解析APIC/PolyPIC形式的P2G使用这些显式高阶粒子状态。</li>
+            <li>验证真实仿真中的视觉效果，观察Learned方法是否能超越APIC，在网格速度场上达到更好的视觉效果，例如涡量保持、动量守恒等。</li>
             <li>联合训练G2P与P2G，以完整G2P→P2G→G2P链的roundtrip误差共同约束中间粒子状态。</li>
           </ol>
         </div>
@@ -1420,7 +1420,7 @@
 
     <footer>
       SOURCE · report.md · diff/phase1 · diff/phase2 · diff/phase3/eval.md · diff/phase4/eval.md · diff/phase5/report.md · diff/phase5/eval.md · diff/phase5/oracle_test.md · diff/phase5/dd_test.md<br>
-      CONFIG · Phase 1 Model1@19400 · Phase 2 Model1@8000 · Phase 4 Model2@47200 · IID/OOD各288样本 · Warp CUDA · TEST_SEED=2
+      CONFIG · Phase 1 P2G Model1@19400 · Phase 2 G2P Model1@8000 · Phase 4 P2G Model2@47200 · IID/OOD各288样本 · Warp CUDA · TEST_SEED=2
     </footer>
   </main>
 </div>
