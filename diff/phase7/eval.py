@@ -5,7 +5,7 @@ import sys
 PHASE7_DIR=os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR=os.path.dirname(os.path.dirname(PHASE7_DIR))
 WARP_CACHE_PATH=os.path.join(ROOT_DIR,"outputs","warp_cache")
-OUTPUT_DIR=os.path.join(ROOT_DIR,"outputs","phase7","eval")
+OUTPUT_DIR=os.path.join(ROOT_DIR,"outputs","phase7_velocity_only","eval")
 os.environ["WARP_CACHE_PATH"]=WARP_CACHE_PATH
 os.makedirs(WARP_CACHE_PATH,exist_ok=True)
 os.makedirs(OUTPUT_DIR,exist_ok=True)
@@ -28,15 +28,10 @@ DEVICE="cuda:0"
 STEPS=100
 SAMPLE_STEPS=(0,25,50,75,100)
 GRID_RESOLUTIONS=(40,44,48,52,56,60,64)
-BEST_UPDATE=6792
-PHASE1_BEST_CHECKPOINT=os.path.join(
-    ROOT_DIR,"outputs","phase7","checkpoints",
-    f"phase1_model1_19400_rollout_update_{BEST_UPDATE}.npz",
+CHECKPOINT_DIR=os.path.join(
+    ROOT_DIR,"outputs","phase7_velocity_only","checkpoints"
 )
-PHASE2_BEST_CHECKPOINT=os.path.join(
-    ROOT_DIR,"outputs","phase7","checkpoints",
-    f"phase2_model1_8000_rollout_update_{BEST_UPDATE}.npz",
-)
+CHECKPOINT_UPDATES=(2500,4500,5000)
 METRIC_COLUMNS=(
     "step","time","velocity_l2","density_l2","amp","exact_amp",
     "amp_l2","residual","energy","exact_energy","energy_ratio",
@@ -55,12 +50,15 @@ SUMMARY_COLUMNS=(
 class Phase7LearnedPGModel:
     name="phase7Learned"
 
-    def __init__(self,device,grid_len,num_particles):
+    def __init__(
+        self,device,grid_len,num_particles,phase1_checkpoint,
+        phase2_checkpoint,
+    ):
         self.device=wp.get_device(device)
         self.grid_len=grid_len
         self.num_particles=num_particles
         self.phase7=phase7_model.Phase7Model(
-            self.device,PHASE1_BEST_CHECKPOINT,PHASE2_BEST_CHECKPOINT
+            self.device,phase1_checkpoint,phase2_checkpoint
         )
         self.particle_velocity=wp.empty(
             num_particles,dtype=wp.vec2,device=self.device
@@ -122,9 +120,23 @@ class Phase7LearnedPGModel:
 
 
 def require_checkpoints():
-    for path in (PHASE1_BEST_CHECKPOINT,PHASE2_BEST_CHECKPOINT):
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"Missing checkpoint {path}")
+    for update in CHECKPOINT_UPDATES:
+        for path in checkpoint_pair(update):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Missing checkpoint {path}")
+
+
+def checkpoint_pair(update):
+    return (
+        os.path.join(
+            CHECKPOINT_DIR,
+            f"phase1_model1_19400_rollout_update_{update}.npz",
+        ),
+        os.path.join(
+            CHECKPOINT_DIR,
+            f"phase2_model1_8000_rollout_update_{update}.npz",
+        ),
+    )
 
 
 def divergence_l2(velocity,grid_len,grid_size):
@@ -206,7 +218,7 @@ def run_method(name,model_factory):
 
 
 def method_factories():
-    return (
+    methods=[
         (
             "APIC",
             lambda state:APICModel(
@@ -222,14 +234,20 @@ def method_factories():
             ),
             0,
         ),
-        (
-            "phase7Learned",
-            lambda state:Phase7LearnedPGModel(
-                DEVICE,phase6.GRID_LEN,phase6.NUM_PARTICLES
-            ),
-            BEST_UPDATE,
-        ),
-    )
+    ]
+    for update in CHECKPOINT_UPDATES:
+        phase1_checkpoint,phase2_checkpoint=checkpoint_pair(update)
+        methods.append(
+            (
+                f"phase7VO{update}",
+                lambda state,p1=phase1_checkpoint,p2=phase2_checkpoint:
+                    Phase7LearnedPGModel(
+                        DEVICE,phase6.GRID_LEN,phase6.NUM_PARTICLES,p1,p2
+                    ),
+                update,
+            )
+        )
+    return tuple(methods)
 
 
 def summary_row(grid_len,method,checkpoint_update,rows):
@@ -246,7 +264,7 @@ def summary_row(grid_len,method,checkpoint_update,rows):
 def write_summary_markdown(path,sample_tables,summary_rows):
     with open(path,"w",encoding="utf-8") as file:
         file.write("# Phase 7 100-step Green-Taylor evaluation\n\n")
-        file.write(f"- checkpoint update:{BEST_UPDATE}\n")
+        file.write(f"- checkpoint updates:{CHECKPOINT_UPDATES}\n")
         file.write(f"- dt:{phase6.DT}\n")
         file.write(f"- mu:{phase6.MU}\n")
         file.write(f"- steps:{STEPS}\n\n")
