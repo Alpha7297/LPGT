@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.codex/
+.vscode/
+*.npy
+*.json
+outputs/
