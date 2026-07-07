@@ -5,10 +5,11 @@ import sys
 PHASE7_DIR=os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR=os.path.dirname(os.path.dirname(PHASE7_DIR))
 WARP_CACHE_PATH=os.path.join(ROOT_DIR,"outputs","warp_cache")
-OUTPUT_DIR=os.path.join(ROOT_DIR,"outputs","phase7_velocity_only","eval")
+OUTPUT_ROOT=os.path.join(ROOT_DIR,"outputs","phase7_velocity_only","eval_k2_8")
+OUTPUT_DIR=OUTPUT_ROOT
 os.environ["WARP_CACHE_PATH"]=WARP_CACHE_PATH
 os.makedirs(WARP_CACHE_PATH,exist_ok=True)
-os.makedirs(OUTPUT_DIR,exist_ok=True)
+os.makedirs(OUTPUT_ROOT,exist_ok=True)
 if ROOT_DIR not in sys.path:
     sys.path.insert(0,ROOT_DIR)
 if os.path.join(ROOT_DIR,"diff") not in sys.path:
@@ -28,6 +29,8 @@ DEVICE="cuda:0"
 STEPS=100
 SAMPLE_STEPS=(0,25,50,75,100)
 GRID_RESOLUTIONS=(40,44,48,52,56,60,64)
+WAVE_NUMBERS=(2,3,4,5,6,7,8)
+TEST_WAVE=2.0
 CHECKPOINT_DIR=os.path.join(
     ROOT_DIR,"outputs","phase7_velocity_only","checkpoints"
 )
@@ -39,12 +42,40 @@ METRIC_COLUMNS=(
     "density_mean","density_std","mass",
 )
 SUMMARY_COLUMNS=(
-    "grid","method","checkpoint_update","velocity_l2_100",
+    "wave","grid","method","checkpoint_update","velocity_l2_100",
     "density_l2_100","amp_100","exact_amp_100","amp_l2_100",
     "residual_100","energy_0","energy_100","energy_ratio_100",
     "momentum_l2_100","divergence_l2_100","density_mean_100",
     "density_std_100","mass_0","mass_100",
 )
+
+
+def high_frequency_base_velocity(positions):
+    x=2.0*np.pi*TEST_WAVE*positions[...,0]
+    y=2.0*np.pi*TEST_WAVE*positions[...,1]
+    return np.stack(
+        (np.sin(x)*np.cos(y),-np.cos(x)*np.sin(y)),axis=-1
+    ).astype(np.float32)
+
+
+def high_frequency_exact_amplitude(time):
+    return phase6.U0*np.exp(
+        -8.0*np.pi*np.pi*TEST_WAVE*TEST_WAVE*phase6.MU*time
+    )
+
+
+def high_frequency_exact_velocity(positions,time):
+    return (
+        high_frequency_exact_amplitude(time)
+        *high_frequency_base_velocity(positions)
+    )
+
+
+def install_high_frequency_benchmark():
+    phase6.base_velocity=high_frequency_base_velocity
+    phase6.exact_amplitude=high_frequency_exact_amplitude
+    phase6.exact_velocity=high_frequency_exact_velocity
+    phase6.BASE_GRID_VELOCITY=None
 
 
 class Phase7LearnedPGModel:
@@ -183,8 +214,8 @@ def write_summary_csv(path,columns,rows):
     with open(path,"w",encoding="utf-8") as file:
         file.write(" ".join(columns)+"\n")
         for row in rows:
-            fields=[str(row[0]),row[1],str(row[2])]
-            fields.extend(f"{value:.10e}" for value in row[3:])
+            fields=[f"{row[0]:.10e}",str(row[1]),row[2],str(row[3])]
+            fields.extend(f"{value:.10e}" for value in row[4:])
             file.write(" ".join(fields)+"\n")
 
 
@@ -254,7 +285,7 @@ def summary_row(grid_len,method,checkpoint_update,rows):
     start=rows[0]
     end=rows[-1]
     return (
-        int(grid_len),method,int(checkpoint_update),
+        float(TEST_WAVE),int(grid_len),method,int(checkpoint_update),
         end[2],end[3],end[4],end[5],end[6],end[7],
         start[8],end[8],end[10],end[13],end[14],
         end[15],end[16],start[17],end[17],
@@ -265,6 +296,7 @@ def write_summary_markdown(path,sample_tables,summary_rows):
     with open(path,"w",encoding="utf-8") as file:
         file.write("# Phase 7 100-step Green-Taylor evaluation\n\n")
         file.write(f"- checkpoint updates:{CHECKPOINT_UPDATES}\n")
+        file.write(f"- wave number:{TEST_WAVE}\n")
         file.write(f"- dt:{phase6.DT}\n")
         file.write(f"- mu:{phase6.MU}\n")
         file.write(f"- steps:{STEPS}\n\n")
@@ -277,10 +309,10 @@ def write_summary_markdown(path,sample_tables,summary_rows):
         file.write("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
         for row in summary_rows:
             file.write(
-                f"| {row[0]} | {row[1]} | {row[3]:.6e} | "
-                f"{row[4]:.6e} | {row[5]:.6e} | {row[6]:.6e} | "
-                f"{row[8]:.6e} | {row[11]:.6e} | {row[12]:.6e} | "
-                f"{row[13]:.6e} |\n"
+                f"| {row[1]} | {row[2]} | {row[4]:.6e} | "
+                f"{row[5]:.6e} | {row[6]:.6e} | {row[7]:.6e} | "
+                f"{row[9]:.6e} | {row[12]:.6e} | {row[13]:.6e} | "
+                f"{row[14]:.6e} |\n"
             )
         file.write("\n## Sampled steps\n\n")
         for key,rows in sample_tables.items():
@@ -301,26 +333,36 @@ def write_summary_markdown(path,sample_tables,summary_rows):
 
 
 def main():
+    global TEST_WAVE,OUTPUT_DIR
     require_checkpoints()
-    summary_rows=[]
-    sample_tables={}
-    for grid_len in GRID_RESOLUTIONS:
-        phase6.set_grid(grid_len)
-        for name,factory,checkpoint_update in method_factories():
-            rows,samples,csv_path=run_method(name,factory)
-            summary_rows.append(
-                summary_row(grid_len,name,checkpoint_update,rows)
-            )
-            sample_tables[(grid_len,name)]=[
-                samples[step] for step in SAMPLE_STEPS
-            ]
-            print(f"saved={csv_path}")
-    summary_path=os.path.join(OUTPUT_DIR,"summary_100step.csv")
-    write_summary_csv(summary_path,SUMMARY_COLUMNS,summary_rows)
-    markdown_path=os.path.join(OUTPUT_DIR,"summary_100step.md")
-    write_summary_markdown(markdown_path,sample_tables,summary_rows)
-    print(f"saved={summary_path}")
-    print(f"saved={markdown_path}")
+    combined_summary_rows=[]
+    for wave_number in WAVE_NUMBERS:
+        TEST_WAVE=float(wave_number)
+        OUTPUT_DIR=os.path.join(OUTPUT_ROOT,f"k{int(wave_number)}")
+        os.makedirs(OUTPUT_DIR,exist_ok=True)
+        install_high_frequency_benchmark()
+        summary_rows=[]
+        sample_tables={}
+        for grid_len in GRID_RESOLUTIONS:
+            phase6.set_grid(grid_len)
+            for name,factory,checkpoint_update in method_factories():
+                rows,samples,csv_path=run_method(name,factory)
+                row=summary_row(grid_len,name,checkpoint_update,rows)
+                summary_rows.append(row)
+                combined_summary_rows.append(row)
+                sample_tables[(grid_len,name)]=[
+                    samples[step] for step in SAMPLE_STEPS
+                ]
+                print(f"saved={csv_path}")
+        summary_path=os.path.join(OUTPUT_DIR,"summary_100step.csv")
+        write_summary_csv(summary_path,SUMMARY_COLUMNS,summary_rows)
+        markdown_path=os.path.join(OUTPUT_DIR,"summary_100step.md")
+        write_summary_markdown(markdown_path,sample_tables,summary_rows)
+        print(f"saved={summary_path}")
+        print(f"saved={markdown_path}")
+    combined_path=os.path.join(OUTPUT_ROOT,"summary_k2_8.csv")
+    write_summary_csv(combined_path,SUMMARY_COLUMNS,combined_summary_rows)
+    print(f"saved={combined_path}")
 
 
 if __name__=="__main__":
