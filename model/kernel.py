@@ -347,6 +347,144 @@ def build_g2p_edges_from_indices(
             edge_features[edge,k]=0.0
 
 
+@wp.kernel
+def build_grid_features_batched(
+    face_u:wp.array2d(dtype=float),
+    face_v:wp.array2d(dtype=float),
+    grid_density:wp.array(dtype=float),
+    grid_features:wp.array2d(dtype=float),
+    grid_len:int,
+    grid_count_per_sample:int,
+):
+    grid=wp.tid()
+    local_grid=grid%grid_count_per_sample
+    sample_base=grid-local_grid
+    x=local_grid%grid_len
+    y=local_grid//grid_len
+    grid_features[grid,0]=face_u[sample_base+grid_id(x,y,grid_len),0]
+    grid_features[grid,1]=face_u[sample_base+grid_id(x+1,y,grid_len),0]
+    grid_features[grid,2]=face_v[sample_base+grid_id(x,y,grid_len),0]
+    grid_features[grid,3]=face_v[sample_base+grid_id(x,y+1,grid_len),0]
+    grid_features[grid,4]=grid_density[grid]
+
+
+@wp.kernel
+def build_p2g_edges_from_indices_batched(
+    particle_pos:wp.array(dtype=wp.vec2),
+    particle_latent:wp.array2d(dtype=float),
+    neighbor_indices:wp.array2d(dtype=int),
+    edge_features:wp.array2d(dtype=float),
+    mask:wp.array2d(dtype=int),
+    grid_len:int,
+    max_context:int,
+    latent_dim:int,
+    grid_count_per_sample:int,
+):
+    tid=wp.tid()
+    grid=tid//max_context
+    slot=tid-grid*max_context
+    particle=neighbor_indices[grid,slot]
+    edge=grid*max_context+slot
+    if particle>=0:
+        local_grid=grid%grid_count_per_sample
+        x=local_grid%grid_len
+        y=local_grid//grid_len
+        h=1.0/float(grid_len)
+        center=wp.vec2((float(x)+0.5)*h,(float(y)+0.5)*h)
+        mask[grid,slot]=1
+        for k in range(latent_dim):
+            edge_features[edge,k]=particle_latent[particle,k]
+        edge_features[edge,latent_dim]=periodic_delta(particle_pos[particle][0],center[0])/h
+        edge_features[edge,latent_dim+1]=periodic_delta(particle_pos[particle][1],center[1])/h
+    else:
+        mask[grid,slot]=0
+        for k in range(latent_dim+2):
+            edge_features[edge,k]=0.0
+
+
+@wp.kernel
+def build_g2p_edges_from_indices_batched(
+    particle_pos:wp.array(dtype=wp.vec2),
+    grid_latent:wp.array2d(dtype=float),
+    neighbor_indices:wp.array2d(dtype=int),
+    edge_features:wp.array2d(dtype=float),
+    mask:wp.array2d(dtype=int),
+    grid_len:int,
+    max_context:int,
+    latent_dim:int,
+    grid_count_per_sample:int,
+):
+    tid=wp.tid()
+    particle=tid//max_context
+    slot=tid-particle*max_context
+    grid=neighbor_indices[particle,slot]
+    edge=particle*max_context+slot
+    if grid>=0:
+        local_grid=grid%grid_count_per_sample
+        x=local_grid%grid_len
+        y=local_grid//grid_len
+        h=1.0/float(grid_len)
+        center_x=(float(x)+0.5)*h
+        center_y=(float(y)+0.5)*h
+        mask[particle,slot]=1
+        for k in range(latent_dim):
+            edge_features[edge,k]=grid_latent[grid,k]
+        edge_features[edge,latent_dim]=periodic_delta(center_x,particle_pos[particle][0])/h
+        edge_features[edge,latent_dim+1]=periodic_delta(center_y,particle_pos[particle][1])/h
+    else:
+        mask[particle,slot]=0
+        for k in range(latent_dim+2):
+            edge_features[edge,k]=0.0
+
+
+@wp.kernel
+def add_particle_residual_vec(
+    residual:wp.array2d(dtype=float),
+    base_velocity:wp.array(dtype=wp.vec2),
+    output:wp.array2d(dtype=float),
+    particle_count:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        output[particle,0]=residual[particle,0]+base_velocity[particle][0]
+        output[particle,1]=residual[particle,1]+base_velocity[particle][1]
+
+
+@wp.kernel
+def add_particle_residual_matrix(
+    residual:wp.array2d(dtype=float),
+    base_velocity:wp.array2d(dtype=float),
+    output:wp.array2d(dtype=float),
+    particle_count:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        output[particle,0]=residual[particle,0]+base_velocity[particle,0]
+        output[particle,1]=residual[particle,1]+base_velocity[particle,1]
+
+
+@wp.kernel
+def add_grid_residual(
+    residual:wp.array2d(dtype=float),
+    face_u:wp.array2d(dtype=float),
+    face_v:wp.array2d(dtype=float),
+    grid_density:wp.array(dtype=float),
+    output:wp.array2d(dtype=float),
+    grid_len:int,
+    grid_count_per_sample:int,
+):
+    grid=wp.tid()
+    local_grid=grid%grid_count_per_sample
+    sample_base=grid-local_grid
+    x=local_grid%grid_len
+    y=local_grid//grid_len
+    u_face=sample_base+grid_id(x+1,y,grid_len)
+    v_face=sample_base+grid_id(x,y+1,grid_len)
+    output[grid,0]=residual[grid,0]+face_u[u_face,0]
+    output[grid,1]=residual[grid,1]+face_v[v_face,0]
+    output[grid,2]=residual[grid,2]+grid_density[grid]
+
+
 class GpuNeighborTables:
     def __init__(
         self,
@@ -569,6 +707,72 @@ class AttentionTransferModel:
         latent=self.grid_encoder.forward(features,grid_count)
         return features,latent
 
+    def encode_grids_batched(
+        self,face_u,face_v,grid_density,grid_count,grid_len,grid_count_per_sample
+    ):
+        features=wp.empty(
+            (int(grid_count),self.grid_feature_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        wp.launch(
+            build_grid_features_batched,
+            dim=int(grid_count),
+            inputs=[
+                face_u,face_v,grid_density,features,int(grid_len),
+                int(grid_count_per_sample)
+            ],
+            device=self.device,
+        )
+        latent=self.grid_encoder.forward(features,grid_count)
+        return features,latent
+
+    def add_grid_residual(
+        self,residual,face_u,face_v,grid_density,grid_count,grid_len,grid_count_per_sample=None
+    ):
+        if grid_count_per_sample is None:
+            grid_count_per_sample=int(grid_len)*int(grid_len)
+        output=wp.empty(
+            (int(grid_count),self.grid_output_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        wp.launch(
+            add_grid_residual,
+            dim=int(grid_count),
+            inputs=[
+                residual,face_u,face_v,grid_density,output,int(grid_len),
+                int(grid_count_per_sample)
+            ],
+            device=self.device,
+        )
+        return output
+
+    def add_particle_residual(self,residual,base_velocity,particle_count):
+        output=wp.empty(
+            (int(particle_count),self.particle_output_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        if len(base_velocity.shape)==1:
+            wp.launch(
+                add_particle_residual_vec,
+                dim=int(particle_count),
+                inputs=[residual,base_velocity,output,int(particle_count)],
+                device=self.device,
+            )
+        else:
+            wp.launch(
+                add_particle_residual_matrix,
+                dim=int(particle_count),
+                inputs=[residual,base_velocity,output,int(particle_count)],
+                device=self.device,
+            )
+        return output
+
     def p2g(
         self,
         particle_pos,
@@ -615,7 +819,10 @@ class AttentionTransferModel:
         decoder_input=NN.concat2(
             grid_latent,attended,grid_count,self.latent_dim,self.latent_dim,self.device
         )
-        return self.grid_decoder.forward(decoder_input,grid_count)
+        residual=self.grid_decoder.forward(decoder_input,grid_count)
+        return self.add_grid_residual(
+            residual,face_u,face_v,grid_density,grid_count,grid_len
+        )
 
     def p2g_with_neighbors(
         self,
@@ -662,7 +869,10 @@ class AttentionTransferModel:
         decoder_input=NN.concat2(
             grid_latent,attended,grid_count,self.latent_dim,self.latent_dim,self.device
         )
-        return self.grid_decoder.forward(decoder_input,grid_count)
+        residual=self.grid_decoder.forward(decoder_input,grid_count)
+        return self.add_grid_residual(
+            residual,face_u,face_v,grid_density,grid_count,grid_len
+        )
 
     def p2g_with_neighbors_matrix_velocity(
         self,
@@ -709,7 +919,65 @@ class AttentionTransferModel:
         decoder_input=NN.concat2(
             grid_latent,attended,grid_count,self.latent_dim,self.latent_dim,self.device
         )
-        return self.grid_decoder.forward(decoder_input,grid_count)
+        residual=self.grid_decoder.forward(decoder_input,grid_count)
+        return self.add_grid_residual(
+            residual,face_u,face_v,grid_density,grid_count,grid_len
+        )
+
+    def p2g_with_neighbors_matrix_velocity_batched(
+        self,
+        particle_pos,
+        particle_velocity,
+        particle_mass_feature,
+        face_u,
+        face_v,
+        grid_density,
+        neighbor_indices,
+        particle_count,
+        grid_count,
+        grid_len,
+        max_context,
+        grid_count_per_sample,
+    ):
+        _,particle_latent=self.encode_particles_matrix_velocity(
+            particle_pos,particle_velocity,particle_mass_feature,
+            particle_count,grid_len
+        )
+        _,grid_latent=self.encode_grids_batched(
+            face_u,face_v,grid_density,grid_count,grid_len,grid_count_per_sample
+        )
+        edge_features=wp.empty(
+            (int(grid_count)*int(max_context),self.edge_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        mask=wp.empty(
+            (int(grid_count),int(max_context)),
+            dtype=int,
+            device=self.device,
+        )
+        wp.launch(
+            build_p2g_edges_from_indices_batched,
+            dim=int(grid_count)*int(max_context),
+            inputs=[
+                particle_pos,particle_latent,neighbor_indices,edge_features,mask,
+                int(grid_len),int(max_context),self.latent_dim,
+                int(grid_count_per_sample)
+            ],
+            device=self.device,
+        )
+        attended=self.p2g_attention.forward(
+            grid_latent,edge_features,mask,grid_count,max_context
+        )
+        decoder_input=NN.concat2(
+            grid_latent,attended,grid_count,self.latent_dim,self.latent_dim,self.device
+        )
+        residual=self.grid_decoder.forward(decoder_input,grid_count)
+        return self.add_grid_residual(
+            residual,face_u,face_v,grid_density,grid_count,grid_len,
+            grid_count_per_sample
+        )
 
     def g2p(
         self,
@@ -758,7 +1026,8 @@ class AttentionTransferModel:
             particle_latent,attended,
             particle_count,self.latent_dim,self.latent_dim,self.device
         )
-        return self.particle_decoder.forward(decoder_input,particle_count)
+        residual=self.particle_decoder.forward(decoder_input,particle_count)
+        return self.add_particle_residual(residual,particle_velocity,particle_count)
 
     def g2p_with_neighbors(
         self,
@@ -806,7 +1075,8 @@ class AttentionTransferModel:
             particle_latent,attended,
             particle_count,self.latent_dim,self.latent_dim,self.device
         )
-        return self.particle_decoder.forward(decoder_input,particle_count)
+        residual=self.particle_decoder.forward(decoder_input,particle_count)
+        return self.add_particle_residual(residual,particle_velocity,particle_count)
 
     def g2p_with_neighbors_matrix_velocity(
         self,
@@ -854,4 +1124,58 @@ class AttentionTransferModel:
             particle_latent,attended,
             particle_count,self.latent_dim,self.latent_dim,self.device
         )
-        return self.particle_decoder.forward(decoder_input,particle_count)
+        residual=self.particle_decoder.forward(decoder_input,particle_count)
+        return self.add_particle_residual(residual,particle_velocity,particle_count)
+
+    def g2p_with_neighbors_matrix_velocity_batched(
+        self,
+        particle_pos,
+        particle_velocity,
+        particle_mass_feature,
+        face_u,
+        face_v,
+        grid_density,
+        neighbor_indices,
+        particle_count,
+        grid_count,
+        grid_len,
+        max_context,
+        grid_count_per_sample,
+    ):
+        _,particle_latent=self.encode_particles_matrix_velocity(
+            particle_pos,particle_velocity,particle_mass_feature,
+            particle_count,grid_len
+        )
+        _,grid_latent=self.encode_grids_batched(
+            face_u,face_v,grid_density,grid_count,grid_len,grid_count_per_sample
+        )
+        edge_features=wp.empty(
+            (int(particle_count)*int(max_context),self.edge_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        mask=wp.empty(
+            (int(particle_count),int(max_context)),
+            dtype=int,
+            device=self.device,
+        )
+        wp.launch(
+            build_g2p_edges_from_indices_batched,
+            dim=int(particle_count)*int(max_context),
+            inputs=[
+                particle_pos,grid_latent,neighbor_indices,edge_features,mask,
+                int(grid_len),int(max_context),self.latent_dim,
+                int(grid_count_per_sample)
+            ],
+            device=self.device,
+        )
+        attended=self.g2p_attention.forward(
+            particle_latent,edge_features,mask,particle_count,max_context
+        )
+        decoder_input=NN.concat2(
+            particle_latent,attended,
+            particle_count,self.latent_dim,self.latent_dim,self.device
+        )
+        residual=self.particle_decoder.forward(decoder_input,particle_count)
+        return self.add_particle_residual(residual,particle_velocity,particle_count)
