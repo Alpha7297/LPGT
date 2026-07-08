@@ -3,6 +3,7 @@ import math
 import os
 import sys
 import time
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -12,6 +13,7 @@ WARP_CACHE_DIR=os.path.join(ROOT,"outputs","warp_cache")
 os.environ.setdefault("WARP_CACHE_PATH",WARP_CACHE_DIR)
 
 import warp as wp
+from warp.optim.linear import CG,LinearOperator
 
 
 if ROOT not in sys.path:
@@ -22,7 +24,7 @@ except AttributeError:
     pass
 
 from random_points.generate import SET_COUNT,load_point_sets
-from model.kernel import AttentionTransferModel
+from model.kernel import AttentionTransferModel,GpuNeighborTables,build_particle_cell_table
 
 
 DEVICE="cuda:0"
@@ -31,18 +33,26 @@ CHECKPOINT_DIR=os.path.join(OUTPUT_DIR,"checkpoints")
 LOSS_WEIGHT_REPORT_PATH=os.path.join(OUTPUT_DIR,"loss_weights.json")
 TRAIN_RESOLUTIONS=(40,48,56,64,72)
 SEED=20260707
-MAX_EPOCHS=50000
+MAX_EPOCHS=30000
 CHECKPOINT_INTERVAL=500
 LOG_INTERVAL=50
-LR_INITIAL=1.0e-3
-LR_AFTER_SWITCH=1.0e-4
-LR_SWITCH_EPOCH=5000
+LR_INITIAL=1.0e-4
+LR_AFTER_SWITCH=1.0e-5
+LR_SWITCH_EPOCH=10000
 WEIGHT_DECAY=1.0e-5
 ADAM_BETA1=0.9
 ADAM_BETA2=0.999
 ADAM_EPS=1.0e-8
 GRADIENT_CLIP=1.0
 LOSS_WEIGHTS=(1.0,1.0,1.0)
+ROLLOUT_STEPS=5
+TEACHER_SCALE=5
+DT=0.01
+RHO0=1.0
+MAX_CELL_PARTICLES=64
+PRESSURE_CG_TOL=1.0e-6
+PRESSURE_CG_ATOL=1.0e-8
+PRESSURE_CG_MAXITER=1000
 MASS_MEAN=1.5
 MASS_STD=1.0/6.0
 MASS_MIN=1.0
@@ -70,6 +80,23 @@ DENSITY_KERNELS=(
     ("epanechnikov",2.0),
     ("tent",2.0),
 )
+KERNEL_KIND_BY_NAME={
+    "tent":0,
+    "epanechnikov":1,
+    "biweight":2,
+    "quadratic_bspline":3,
+}
+
+
+@contextmanager
+def disabled_tape():
+    runtime=wp._src.context.runtime
+    active_tape=runtime.tape
+    runtime.tape=None
+    try:
+        yield
+    finally:
+        runtime.tape=active_tape
 
 
 @wp.kernel
@@ -99,6 +126,751 @@ def grid_loss_kernel(
     drho=pred[grid,2]-target[grid,2]
     wp.atomic_add(loss_terms,1,scale*(du*du+dv*dv))
     wp.atomic_add(loss_terms,2,scale*(drho*drho))
+
+
+@wp.func
+def train_periodic_delta(a:float,b:float):
+    value=a-b
+    return value-wp.floor(value+0.5)
+
+
+@wp.func
+def train_wrap(value:float):
+    return value-wp.floor(value)
+
+
+@wp.func
+def train_grid_id(x:int,y:int,grid_len:int):
+    return (y%grid_len)*grid_len+(x%grid_len)
+
+
+@wp.func
+def train_face_center_x(gx:int,component:int):
+    if component==0:
+        return float(gx)
+    return float(gx)+0.5
+
+
+@wp.func
+def train_face_center_y(gy:int,component:int):
+    if component==0:
+        return float(gy)+0.5
+    return float(gy)
+
+
+@wp.func
+def train_kernel_1d(value:float,radius:float,kernel_kind:int):
+    absolute=wp.abs(value)
+    if absolute>=radius:
+        return 0.0
+    normalized=value/radius
+    if kernel_kind==0:
+        return (1.0-absolute/radius)/radius
+    if kernel_kind==1:
+        return 0.75*(1.0-normalized*normalized)/radius
+    if kernel_kind==2:
+        base=1.0-normalized*normalized
+        return (15.0/16.0)*base*base/radius
+    scaled=1.5*value/radius
+    scaled_abs=wp.abs(scaled)
+    base=float(0.0)
+    if scaled_abs<0.5:
+        base=0.75-scaled*scaled
+    elif scaled_abs<1.5:
+        base=0.5*(1.5-scaled_abs)*(1.5-scaled_abs)
+    return 1.5*base/radius
+
+
+@wp.func
+def train_kernel_weight(dx:float,dy:float,radius:float,kernel_kind:int):
+    return train_kernel_1d(dx,radius,kernel_kind)*train_kernel_1d(dy,radius,kernel_kind)
+
+
+@wp.kernel
+def face_vector_to_matrix_kernel(
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    face_u_matrix:wp.array2d(dtype=float),
+    face_v_matrix:wp.array2d(dtype=float),
+    grid_count:int,
+):
+    grid=wp.tid()
+    if grid<grid_count:
+        face_u_matrix[grid,0]=face_u[grid]
+        face_v_matrix[grid,0]=face_v[grid]
+
+
+@wp.kernel
+def grid_output_to_faces_kernel(
+    grid_output:wp.array2d(dtype=float),
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    face_u_matrix:wp.array2d(dtype=float),
+    face_v_matrix:wp.array2d(dtype=float),
+    density:wp.array(dtype=float),
+    grid_len:int,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    u_face=train_grid_id(x+1,y,grid_len)
+    v_face=train_grid_id(x,y+1,grid_len)
+    face_u[u_face]=grid_output[grid,0]
+    face_v[v_face]=grid_output[grid,1]
+    face_u_matrix[u_face,0]=grid_output[grid,0]
+    face_v_matrix[v_face,0]=grid_output[grid,1]
+    density[grid]=grid_output[grid,2]
+
+
+@wp.kernel
+def grid_output_to_face_vectors_kernel(
+    grid_output:wp.array2d(dtype=float),
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    density:wp.array(dtype=float),
+    grid_len:int,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    face_u[train_grid_id(x+1,y,grid_len)]=grid_output[grid,0]
+    face_v[train_grid_id(x,y+1,grid_len)]=grid_output[grid,1]
+    density[grid]=grid_output[grid,2]
+
+
+@wp.kernel
+def faces_to_grid_output_kernel(
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    density:wp.array(dtype=float),
+    grid_output:wp.array2d(dtype=float),
+    grid_len:int,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    grid_output[grid,0]=face_u[train_grid_id(x+1,y,grid_len)]
+    grid_output[grid,1]=face_v[train_grid_id(x,y+1,grid_len)]
+    grid_output[grid,2]=density[grid]
+
+
+@wp.kernel
+def scatter_density_weight_sum_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    weight_sum:wp.array(dtype=float),
+    particle_count:int,
+    grid_len:int,
+    radius:float,
+    kernel_kind:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        scaled_x=point[0]*float(grid_len)-0.5
+        scaled_y=point[1]*float(grid_len)-0.5
+        base_x=int(wp.floor(scaled_x))
+        base_y=int(wp.floor(scaled_y))
+        frac_x=scaled_x-float(base_x)
+        frac_y=scaled_y-float(base_y)
+        search=int(wp.ceil(radius))+1
+        total=float(0.0)
+        for oy in range(-search,search+1):
+            wy=train_kernel_1d(frac_y-float(oy),radius,kernel_kind)
+            for ox in range(-search,search+1):
+                wx=train_kernel_1d(frac_x-float(ox),radius,kernel_kind)
+                total+=wx*wy
+        weight_sum[particle]=total
+
+
+@wp.kernel
+def scatter_density_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    particle_mass:wp.array(dtype=float),
+    weight_sum:wp.array(dtype=float),
+    grid_mass:wp.array(dtype=float),
+    particle_count:int,
+    grid_len:int,
+    radius:float,
+    kernel_kind:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        scaled_x=point[0]*float(grid_len)-0.5
+        scaled_y=point[1]*float(grid_len)-0.5
+        base_x=int(wp.floor(scaled_x))
+        base_y=int(wp.floor(scaled_y))
+        frac_x=scaled_x-float(base_x)
+        frac_y=scaled_y-float(base_y)
+        search=int(wp.ceil(radius))+1
+        inverse_weight=1.0/wp.max(weight_sum[particle],1.0e-20)
+        for oy in range(-search,search+1):
+            wy=train_kernel_1d(frac_y-float(oy),radius,kernel_kind)
+            gy=base_y+oy
+            for ox in range(-search,search+1):
+                wx=train_kernel_1d(frac_x-float(ox),radius,kernel_kind)
+                weight=wx*wy
+                if weight>0.0:
+                    gx=base_x+ox
+                    grid=train_grid_id(gx,gy,grid_len)
+                    wp.atomic_add(
+                        grid_mass,grid,
+                        particle_mass[particle]*weight*inverse_weight
+                    )
+
+
+@wp.kernel
+def normalize_density_kernel(
+    grid_mass:wp.array(dtype=float),
+    density:wp.array(dtype=float),
+    grid_count:int,
+):
+    grid=wp.tid()
+    if grid<grid_count:
+        density[grid]=grid_mass[grid]*float(grid_count)
+
+
+@wp.kernel
+def kernel_g2p_component_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    face_values:wp.array(dtype=float),
+    particle_velocity:wp.array2d(dtype=float),
+    particle_count:int,
+    grid_len:int,
+    component:int,
+    radius:float,
+    kernel_kind:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        point_h=point*float(grid_len)
+        base_x=int(0)
+        base_y=int(0)
+        if component==0:
+            base_x=int(wp.floor(point_h[0]))
+            base_y=int(wp.floor(point_h[1]-0.5))
+        else:
+            base_x=int(wp.floor(point_h[0]-0.5))
+            base_y=int(wp.floor(point_h[1]))
+        search=int(wp.ceil(radius))+1
+        numerator=float(0.0)
+        denominator=float(0.0)
+        for oy in range(-search,search+1):
+            gy=(base_y+oy)%grid_len
+            for ox in range(-search,search+1):
+                gx=(base_x+ox)%grid_len
+                center_x=train_face_center_x(gx,component)/float(grid_len)
+                center_y=train_face_center_y(gy,component)/float(grid_len)
+                dx=train_periodic_delta(center_x,point[0])*float(grid_len)
+                dy=train_periodic_delta(center_y,point[1])*float(grid_len)
+                weight=train_kernel_weight(dx,dy,radius,kernel_kind)
+                if weight>0.0:
+                    numerator+=weight*face_values[train_grid_id(gx,gy,grid_len)]
+                    denominator+=weight
+        if denominator>1.0e-12:
+            particle_velocity[particle,component]=numerator/denominator
+        else:
+            particle_velocity[particle,component]=0.0
+
+
+@wp.kernel
+def apic_g2p_component_train_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    face_values:wp.array(dtype=float),
+    particle_velocity:wp.array2d(dtype=float),
+    affine:wp.array3d(dtype=float),
+    particle_count:int,
+    grid_len:int,
+    component:int,
+    radius:float,
+    kernel_kind:int,
+    fit_lambda:float,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        point_h=point*float(grid_len)
+        base_x=int(0)
+        base_y=int(0)
+        if component==0:
+            base_x=int(wp.floor(point_h[0]))
+            base_y=int(wp.floor(point_h[1]-0.5))
+        else:
+            base_x=int(wp.floor(point_h[0]-0.5))
+            base_y=int(wp.floor(point_h[1]))
+        search=int(wp.ceil(radius))+1
+        m00=float(0.0)
+        m01=float(0.0)
+        m02=float(0.0)
+        m11=float(0.0)
+        m12=float(0.0)
+        m22=float(0.0)
+        b0=float(0.0)
+        b1=float(0.0)
+        b2=float(0.0)
+        for oy in range(-search,search+1):
+            gy=(base_y+oy)%grid_len
+            for ox in range(-search,search+1):
+                gx=(base_x+ox)%grid_len
+                center_x=train_face_center_x(gx,component)/float(grid_len)
+                center_y=train_face_center_y(gy,component)/float(grid_len)
+                dx=train_periodic_delta(center_x,point[0])
+                dy=train_periodic_delta(center_y,point[1])
+                weight=train_kernel_weight(
+                    dx*float(grid_len),dy*float(grid_len),
+                    radius,kernel_kind
+                )
+                if weight>0.0:
+                    value=face_values[train_grid_id(gx,gy,grid_len)]
+                    m00+=weight
+                    m01+=weight*dx
+                    m02+=weight*dy
+                    m11+=weight*dx*dx
+                    m12+=weight*dx*dy
+                    m22+=weight*dy*dy
+                    b0+=weight*value
+                    b1+=weight*dx*value
+                    b2+=weight*dy*value
+        m11+=fit_lambda
+        m22+=fit_lambda
+        det=(
+            m00*(m11*m22-m12*m12)-
+            m01*(m01*m22-m12*m02)+
+            m02*(m01*m12-m11*m02)
+        )
+        if wp.abs(det)>1.0e-20:
+            inv00=(m11*m22-m12*m12)/det
+            inv01=(m02*m12-m01*m22)/det
+            inv02=(m01*m12-m02*m11)/det
+            inv11=(m00*m22-m02*m02)/det
+            inv12=(m01*m02-m00*m12)/det
+            inv22=(m00*m11-m01*m01)/det
+            c0=inv00*b0+inv01*b1+inv02*b2
+            c1=inv01*b0+inv11*b1+inv12*b2
+            c2=inv02*b0+inv12*b1+inv22*b2
+            particle_velocity[particle,component]=c0
+            affine[particle,component,0]=c1
+            affine[particle,component,1]=c2
+        else:
+            particle_velocity[particle,component]=0.0
+            affine[particle,component,0]=0.0
+            affine[particle,component,1]=0.0
+
+
+@wp.kernel
+def apic_p2g_component_train_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    particle_mass:wp.array(dtype=float),
+    particle_velocity:wp.array2d(dtype=float),
+    affine:wp.array3d(dtype=float),
+    face_values:wp.array(dtype=float),
+    particle_count:int,
+    grid_len:int,
+    component:int,
+    radius:float,
+    kernel_kind:int,
+):
+    face=wp.tid()
+    gx=face%grid_len
+    gy=face//grid_len
+    center_x=train_face_center_x(gx,component)/float(grid_len)
+    center_y=train_face_center_y(gy,component)/float(grid_len)
+    numerator=float(0.0)
+    denominator=float(0.0)
+    for particle in range(particle_count):
+        point=particle_pos[particle]
+        dx=train_periodic_delta(center_x,point[0])
+        dy=train_periodic_delta(center_y,point[1])
+        weight=(
+            train_kernel_weight(
+                dx*float(grid_len),dy*float(grid_len),
+                radius,kernel_kind
+            )*
+            particle_mass[particle]
+        )
+        if weight>0.0:
+            reconstructed=(
+                particle_velocity[particle,component]+
+                affine[particle,component,0]*dx+
+                affine[particle,component,1]*dy
+            )
+            numerator+=weight*reconstructed
+            denominator+=weight
+    if denominator>1.0e-12:
+        face_values[face]=numerator/denominator
+    else:
+        face_values[face]=0.0
+
+
+@wp.kernel
+def apic_p2g_component_cell_train_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    particle_mass:wp.array(dtype=float),
+    particle_velocity:wp.array2d(dtype=float),
+    affine:wp.array3d(dtype=float),
+    cell_counts:wp.array(dtype=int),
+    cell_particles:wp.array2d(dtype=int),
+    face_values:wp.array(dtype=float),
+    grid_len:int,
+    component:int,
+    radius:float,
+    kernel_kind:int,
+    max_cell_particles:int,
+):
+    face=wp.tid()
+    gx=face%grid_len
+    gy=face//grid_len
+    center_x=train_face_center_x(gx,component)/float(grid_len)
+    center_y=train_face_center_y(gy,component)/float(grid_len)
+    base_x=int(wp.floor(center_x*float(grid_len)))%grid_len
+    base_y=int(wp.floor(center_y*float(grid_len)))%grid_len
+    search=int(wp.ceil(radius))+1
+    numerator=float(0.0)
+    denominator=float(0.0)
+    for oy in range(-search,search+1):
+        cy=(base_y+oy)%grid_len
+        for ox in range(-search,search+1):
+            cx=(base_x+ox)%grid_len
+            cell=train_grid_id(cx,cy,grid_len)
+            cell_count=cell_counts[cell]
+            if cell_count>max_cell_particles:
+                cell_count=max_cell_particles
+            for slot in range(max_cell_particles):
+                if slot<cell_count:
+                    particle=cell_particles[cell,slot]
+                    point=particle_pos[particle]
+                    dx=train_periodic_delta(center_x,point[0])
+                    dy=train_periodic_delta(center_y,point[1])
+                    weight=(
+                        train_kernel_weight(
+                            dx*float(grid_len),dy*float(grid_len),
+                            radius,kernel_kind
+                        )*
+                        particle_mass[particle]
+                    )
+                    if weight>0.0:
+                        reconstructed=(
+                            particle_velocity[particle,component]+
+                            affine[particle,component,0]*dx+
+                            affine[particle,component,1]*dy
+                        )
+                        numerator+=weight*reconstructed
+                        denominator+=weight
+    if denominator>1.0e-12:
+        face_values[face]=numerator/denominator
+    else:
+        face_values[face]=0.0
+
+
+@wp.kernel
+def advect_particles_train_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    particle_velocity:wp.array2d(dtype=float),
+    next_particle_pos:wp.array(dtype=wp.vec2),
+    dt:float,
+    particle_count:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        next_particle_pos[particle]=wp.vec2(
+            train_wrap(point[0]+dt*particle_velocity[particle,0]),
+            train_wrap(point[1]+dt*particle_velocity[particle,1]),
+        )
+
+
+@wp.kernel
+def restrict_teacher_faces_kernel(
+    teacher_face_u:wp.array(dtype=float),
+    teacher_face_v:wp.array(dtype=float),
+    teacher_density:wp.array(dtype=float),
+    target_grid:wp.array2d(dtype=float),
+    student_grid_len:int,
+    teacher_grid_len:int,
+    scale:int,
+):
+    grid=wp.tid()
+    x=grid%student_grid_len
+    y=grid//student_grid_len
+    total_u=float(0.0)
+    total_v=float(0.0)
+    total_rho=float(0.0)
+    for oy in range(scale):
+        for ox in range(scale):
+            tx=x*scale+ox
+            ty=y*scale+oy
+            total_rho+=teacher_density[train_grid_id(tx,ty,teacher_grid_len)]
+            total_u+=teacher_face_u[
+                train_grid_id(x*scale+scale,y*scale+oy,teacher_grid_len)
+            ]
+            total_v+=teacher_face_v[
+                train_grid_id(x*scale+ox,y*scale+scale,teacher_grid_len)
+            ]
+    inverse=1.0/float(scale*scale)
+    target_grid[grid,0]=total_u*inverse
+    target_grid[grid,1]=total_v*inverse
+    target_grid[grid,2]=total_rho*inverse
+
+
+@wp.kernel
+def clear_scalar_train_kernel(value:wp.array(dtype=float)):
+    value[0]=0.0
+
+
+@wp.kernel
+def sum_array_mean_kernel(
+    values:wp.array(dtype=float),
+    mean:wp.array(dtype=float),
+    count:int,
+):
+    index=wp.tid()
+    if index<count:
+        wp.atomic_add(mean,0,values[index]/float(count))
+
+
+@wp.kernel
+def pressure_rhs_kernel(
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    density:wp.array(dtype=float),
+    rhs:wp.array(dtype=float),
+    rhs_mean:wp.array(dtype=float),
+    grid_len:int,
+    rho0:float,
+    dt:float,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    h=1.0/float(grid_len)
+    divergence=(
+        face_u[train_grid_id(x+1,y,grid_len)]-
+        face_u[train_grid_id(x,y,grid_len)]+
+        face_v[train_grid_id(x,y+1,grid_len)]-
+        face_v[train_grid_id(x,y,grid_len)]
+    )/h
+    value=-rho0*divergence/dt
+    rhs[grid]=value
+    wp.atomic_add(rhs_mean,0,value/float(grid_len*grid_len))
+
+
+@wp.kernel
+def center_rhs_kernel(
+    rhs:wp.array(dtype=float),
+    rhs_mean:wp.array(dtype=float),
+    anchor:int,
+    grid_count:int,
+):
+    grid=wp.tid()
+    if grid<grid_count:
+        if grid==anchor:
+            rhs[grid]=0.0
+        else:
+            rhs[grid]-=rhs_mean[0]
+
+
+@wp.kernel
+def pressure_matvec_train_kernel(
+    x_in:wp.array(dtype=float),
+    y_in:wp.array(dtype=float),
+    z_out:wp.array(dtype=float),
+    alpha:float,
+    beta:float,
+    grid_len:int,
+    anchor:int,
+    grid_count:int,
+):
+    grid=wp.tid()
+    if grid<grid_count:
+        if grid==anchor:
+            value=x_in[grid]
+        else:
+            x=grid%grid_len
+            y=grid//grid_len
+            h=1.0/float(grid_len)
+            inv_h2=1.0/(h*h)
+            value=4.0*x_in[grid]
+            left=train_grid_id(x-1,y,grid_len)
+            right=train_grid_id(x+1,y,grid_len)
+            down=train_grid_id(x,y-1,grid_len)
+            up=train_grid_id(x,y+1,grid_len)
+            if left!=anchor:
+                value-=x_in[left]
+            if right!=anchor:
+                value-=x_in[right]
+            if down!=anchor:
+                value-=x_in[down]
+            if up!=anchor:
+                value-=x_in[up]
+            value=value*inv_h2
+        z_out[grid]=alpha*value+beta*y_in[grid]
+
+
+@wp.kernel
+def project_faces_train_kernel(
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    pressure:wp.array(dtype=float),
+    projected_face_u:wp.array(dtype=float),
+    projected_face_v:wp.array(dtype=float),
+    grid_len:int,
+    rho0:float,
+    dt:float,
+):
+    face=wp.tid()
+    x=face%grid_len
+    y=face//grid_len
+    h=1.0/float(grid_len)
+    left=train_grid_id(x-1,y,grid_len)
+    right=train_grid_id(x,y,grid_len)
+    down=train_grid_id(x,y-1,grid_len)
+    up=train_grid_id(x,y,grid_len)
+    projected_face_u[face]=face_u[face]-dt*(pressure[right]-pressure[left])/(rho0*h)
+    projected_face_v[face]=face_v[face]-dt*(pressure[up]-pressure[down])/(rho0*h)
+
+
+@wp.kernel
+def projection_output_and_grad_kernel(
+    projected_face_u:wp.array(dtype=float),
+    projected_face_v:wp.array(dtype=float),
+    density:wp.array(dtype=float),
+    target:wp.array2d(dtype=float),
+    grid_output:wp.array2d(dtype=float),
+    grid_output_grad:wp.array2d(dtype=float),
+    loss_terms:wp.array(dtype=float),
+    grid_len:int,
+    weight_grid_velocity:float,
+    weight_grid_density:float,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    scale=1.0/float(grid_len*grid_len)
+    u_value=projected_face_u[train_grid_id(x+1,y,grid_len)]
+    v_value=projected_face_v[train_grid_id(x,y+1,grid_len)]
+    rho_value=density[grid]
+    grid_output[grid,0]=u_value
+    grid_output[grid,1]=v_value
+    grid_output[grid,2]=rho_value
+    du=u_value-target[grid,0]
+    dv=v_value-target[grid,1]
+    drho=rho_value-target[grid,2]
+    wp.atomic_add(loss_terms,1,scale*(du*du+dv*dv))
+    wp.atomic_add(loss_terms,2,scale*(drho*drho))
+    grid_output_grad[grid,0]=2.0*weight_grid_velocity*scale*du
+    grid_output_grad[grid,1]=2.0*weight_grid_velocity*scale*dv
+    grid_output_grad[grid,2]=2.0*weight_grid_density*scale*drho
+
+
+@wp.kernel
+def particle_rollout_loss_kernel(
+    pred:wp.array2d(dtype=float),
+    target:wp.array2d(dtype=float),
+    mass:wp.array(dtype=float),
+    pred_grad:wp.array2d(dtype=float),
+    loss_terms:wp.array(dtype=float),
+    particle_count:int,
+    weight_particle:float,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        dx=pred[particle,0]-target[particle,0]
+        dy=pred[particle,1]-target[particle,1]
+        weight=mass[particle]
+        wp.atomic_add(loss_terms,0,weight*(dx*dx+dy*dy))
+        pred_grad[particle,0]=2.0*weight_particle*weight*dx
+        pred_grad[particle,1]=2.0*weight_particle*weight*dy
+
+
+@wp.kernel
+def output_grad_to_face_grads_kernel(
+    grid_output_grad:wp.array2d(dtype=float),
+    projected_face_u_grad:wp.array(dtype=float),
+    projected_face_v_grad:wp.array(dtype=float),
+    density_grad:wp.array(dtype=float),
+    grid_len:int,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    projected_face_u_grad[train_grid_id(x+1,y,grid_len)]=grid_output_grad[grid,0]
+    projected_face_v_grad[train_grid_id(x,y+1,grid_len)]=grid_output_grad[grid,1]
+    density_grad[grid]=grid_output_grad[grid,2]
+
+
+@wp.kernel
+def pressure_adjoint_rhs_kernel(
+    projected_face_u_grad:wp.array(dtype=float),
+    projected_face_v_grad:wp.array(dtype=float),
+    pressure_grad_rhs:wp.array(dtype=float),
+    grid_len:int,
+    rho0:float,
+    dt:float,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    h=1.0/float(grid_len)
+    value=(
+        projected_face_u_grad[train_grid_id(x+1,y,grid_len)]-
+        projected_face_u_grad[train_grid_id(x,y,grid_len)]+
+        projected_face_v_grad[train_grid_id(x,y+1,grid_len)]-
+        projected_face_v_grad[train_grid_id(x,y,grid_len)]
+    )*dt/(rho0*h)
+    pressure_grad_rhs[grid]=value
+
+
+@wp.kernel
+def accumulate_projection_input_grads_kernel(
+    projected_face_u_grad:wp.array(dtype=float),
+    projected_face_v_grad:wp.array(dtype=float),
+    density_grad:wp.array(dtype=float),
+    adjoint_pressure:wp.array(dtype=float),
+    face_u_grad:wp.array(dtype=float),
+    face_v_grad:wp.array(dtype=float),
+    grid_output_grad:wp.array2d(dtype=float),
+    grid_len:int,
+    rho0:float,
+    dt:float,
+):
+    face=wp.tid()
+    x=face%grid_len
+    y=face//grid_len
+    h=1.0/float(grid_len)
+    left=train_grid_id(x-1,y,grid_len)
+    right=train_grid_id(x,y,grid_len)
+    down=train_grid_id(x,y-1,grid_len)
+    up=train_grid_id(x,y,grid_len)
+    face_u_grad[face]=(
+        projected_face_u_grad[face]+
+        rho0*(adjoint_pressure[right]-adjoint_pressure[left])/(dt*h)
+    )
+    face_v_grad[face]=(
+        projected_face_v_grad[face]+
+        rho0*(adjoint_pressure[up]-adjoint_pressure[down])/(dt*h)
+    )
+    grid=face
+    gx=grid%grid_len
+    gy=grid//grid_len
+    grid_output_grad[grid,0]=face_u_grad[train_grid_id(gx+1,gy,grid_len)]
+    grid_output_grad[grid,1]=face_v_grad[train_grid_id(gx,gy+1,grid_len)]
+    grid_output_grad[grid,2]=density_grad[grid]
+
+
+@wp.kernel
+def total_rollout_loss_kernel(
+    loss_terms:wp.array(dtype=float),
+    total_loss:wp.array(dtype=float),
+    weight_particle:float,
+    weight_grid_velocity:float,
+    weight_grid_density:float,
+):
+    total_loss[0]=(
+        weight_particle*loss_terms[0]+
+        weight_grid_velocity*loss_terms[1]+
+        weight_grid_density*loss_terms[2]
+    )
 
 
 @wp.kernel
@@ -459,6 +1231,653 @@ def build_g2p_neighbor_indices(points,grid_len,radius_h,max_context):
     }
 
 
+class DensityScatterGpu:
+    def __init__(self,device,particle_count,grid_count,grid_len,radius,kernel_kind):
+        self.device=wp.get_device(device)
+        self.particle_count=int(particle_count)
+        self.grid_count=int(grid_count)
+        self.grid_len=int(grid_len)
+        self.radius=float(radius)
+        self.kernel_kind=int(kernel_kind)
+        self.weight_sum=wp.empty(
+            self.particle_count,dtype=float,device=self.device
+        )
+        self.grid_mass=wp.zeros(
+            self.grid_count,dtype=float,device=self.device
+        )
+
+    def compute(self,particle_pos,particle_mass,density):
+        self.grid_mass.zero_()
+        wp.launch(
+            scatter_density_weight_sum_kernel,
+            dim=self.particle_count,
+            inputs=[
+                particle_pos,self.weight_sum,self.particle_count,self.grid_len,
+                self.radius,self.kernel_kind,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            scatter_density_kernel,
+            dim=self.particle_count,
+            inputs=[
+                particle_pos,particle_mass,self.weight_sum,self.grid_mass,
+                self.particle_count,self.grid_len,self.radius,self.kernel_kind,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            normalize_density_kernel,
+            dim=self.grid_count,
+            inputs=[self.grid_mass,density,self.grid_count],
+            device=self.device,
+        )
+
+
+class PressureProjectionTrain:
+    def __init__(self,device,grid_len):
+        self.device=wp.get_device(device)
+        self.grid_len=int(grid_len)
+        self.grid_count=self.grid_len*self.grid_len
+        self.anchor=self.grid_count-1
+        self.pressure=wp.zeros(self.grid_count,dtype=float,device=self.device)
+        self.rhs=wp.zeros(self.grid_count,dtype=float,device=self.device)
+        self.rhs_mean=wp.zeros(1,dtype=float,device=self.device)
+        self.adjoint=wp.zeros(self.grid_count,dtype=float,device=self.device)
+        self.adjoint_rhs=wp.zeros(self.grid_count,dtype=float,device=self.device)
+        self.adjoint_mean=wp.zeros(1,dtype=float,device=self.device)
+        self.operator=self.create_operator()
+        self.solver=CG(
+            self.operator,
+            self.rhs,
+            self.pressure,
+            tol=PRESSURE_CG_TOL,
+            atol=PRESSURE_CG_ATOL,
+            maxiter=PRESSURE_CG_MAXITER,
+            check_every=10,
+            use_cuda_graph=False,
+        )
+        self.adjoint_solver=CG(
+            self.operator,
+            self.adjoint_rhs,
+            self.adjoint,
+            tol=PRESSURE_CG_TOL,
+            atol=PRESSURE_CG_ATOL,
+            maxiter=PRESSURE_CG_MAXITER,
+            check_every=10,
+            use_cuda_graph=False,
+        )
+
+    def create_operator(self):
+        grid_len=self.grid_len
+        grid_count=self.grid_count
+        anchor=self.anchor
+        device=self.device
+
+        def matvec(x,y,z,alpha,beta):
+            wp.launch(
+                pressure_matvec_train_kernel,
+                dim=grid_count,
+                inputs=[x,y,z,alpha,beta,grid_len,anchor,grid_count],
+                device=device,
+            )
+
+        return LinearOperator(
+            shape=(grid_count,grid_count),
+            dtype=wp.float32,
+            device=self.device,
+            matvec=matvec,
+        )
+
+    def solve_pressure(self,face_u,face_v,density):
+        wp.launch(
+            clear_scalar_train_kernel,
+            dim=1,
+            inputs=[self.rhs_mean],
+            device=self.device,
+        )
+        wp.launch(
+            pressure_rhs_kernel,
+            dim=self.grid_count,
+            inputs=[
+                face_u,face_v,density,self.rhs,self.rhs_mean,self.grid_len,
+                float(RHO0),float(DT),
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            center_rhs_kernel,
+            dim=self.grid_count,
+            inputs=[self.rhs,self.rhs_mean,self.anchor,self.grid_count],
+            device=self.device,
+        )
+        self.pressure.zero_()
+        self.solver()
+        return self.pressure
+
+    def project(self,face_u,face_v,density):
+        pressure=self.solve_pressure(face_u,face_v,density)
+        projected_face_u=wp.empty(self.grid_count,dtype=float,device=self.device)
+        projected_face_v=wp.empty(self.grid_count,dtype=float,device=self.device)
+        wp.launch(
+            project_faces_train_kernel,
+            dim=self.grid_count,
+            inputs=[
+                face_u,face_v,pressure,projected_face_u,projected_face_v,
+                self.grid_len,float(RHO0),float(DT),
+            ],
+            device=self.device,
+        )
+        return projected_face_u,projected_face_v,pressure
+
+    def grid_output_adjoint(self,grid_output_grad):
+        projected_face_u_grad=wp.zeros(
+            self.grid_count,dtype=float,device=self.device
+        )
+        projected_face_v_grad=wp.zeros(
+            self.grid_count,dtype=float,device=self.device
+        )
+        density_grad=wp.zeros(self.grid_count,dtype=float,device=self.device)
+        wp.launch(
+            output_grad_to_face_grads_kernel,
+            dim=self.grid_count,
+            inputs=[
+                grid_output_grad,projected_face_u_grad,projected_face_v_grad,
+                density_grad,self.grid_len,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            pressure_adjoint_rhs_kernel,
+            dim=self.grid_count,
+            inputs=[
+                projected_face_u_grad,projected_face_v_grad,self.adjoint_rhs,
+                self.grid_len,float(RHO0),float(DT),
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            clear_scalar_train_kernel,
+            dim=1,
+            inputs=[self.adjoint_mean],
+            device=self.device,
+        )
+        wp.launch(
+            sum_array_mean_kernel,
+            dim=self.grid_count,
+            inputs=[self.adjoint_rhs,self.adjoint_mean,self.grid_count],
+            device=self.device,
+        )
+        wp.launch(
+            center_rhs_kernel,
+            dim=self.grid_count,
+            inputs=[self.adjoint_rhs,self.adjoint_mean,self.anchor,self.grid_count],
+            device=self.device,
+        )
+        self.adjoint.zero_()
+        self.adjoint_solver()
+        input_grad=wp.empty(
+            (self.grid_count,3),dtype=float,device=self.device
+        )
+        face_u_grad=wp.empty(self.grid_count,dtype=float,device=self.device)
+        face_v_grad=wp.empty(self.grid_count,dtype=float,device=self.device)
+        wp.launch(
+            accumulate_projection_input_grads_kernel,
+            dim=self.grid_count,
+            inputs=[
+                projected_face_u_grad,projected_face_v_grad,density_grad,
+                self.adjoint,face_u_grad,face_v_grad,input_grad,self.grid_len,
+                float(RHO0),float(DT),
+            ],
+            device=self.device,
+        )
+        return input_grad
+
+
+class ParticleCellTable:
+    def __init__(self,device,particle_count,grid_count,grid_len):
+        self.device=wp.get_device(device)
+        self.particle_count=int(particle_count)
+        self.grid_count=int(grid_count)
+        self.grid_len=int(grid_len)
+        self.cell_counts=wp.zeros(self.grid_count,dtype=int,device=self.device)
+        self.cell_particles=wp.empty(
+            (self.grid_count,MAX_CELL_PARTICLES),dtype=int,device=self.device
+        )
+        self.cell_overflow=wp.zeros(1,dtype=int,device=self.device)
+
+    def rebuild(self,particle_pos):
+        self.cell_counts.zero_()
+        self.cell_overflow.zero_()
+        wp.launch(
+            build_particle_cell_table,
+            dim=self.particle_count,
+            inputs=[
+                particle_pos,self.cell_counts,self.cell_particles,
+                self.cell_overflow,self.particle_count,self.grid_len,
+                MAX_CELL_PARTICLES,
+            ],
+            device=self.device,
+        )
+
+
+def launch_kernel_g2p(particle_pos,face_u,face_v,particle_count,grid_len,radius,kernel_kind,device):
+    particle_velocity=wp.empty((particle_count,2),dtype=float,device=device)
+    for component,face_values in ((0,face_u),(1,face_v)):
+        wp.launch(
+            kernel_g2p_component_kernel,
+            dim=particle_count,
+            inputs=[
+                particle_pos,face_values,particle_velocity,particle_count,
+                grid_len,int(component),float(radius),int(kernel_kind),
+            ],
+            device=device,
+        )
+    return particle_velocity
+
+
+def launch_apic_g2p(particle_pos,face_u,face_v,particle_count,grid_len,radius,kernel_kind,device):
+    particle_velocity=wp.empty((particle_count,2),dtype=float,device=device)
+    affine=wp.empty((particle_count,2,2),dtype=float,device=device)
+    for component,face_values in ((0,face_u),(1,face_v)):
+        wp.launch(
+            apic_g2p_component_train_kernel,
+            dim=particle_count,
+            inputs=[
+                particle_pos,face_values,particle_velocity,affine,
+                particle_count,grid_len,int(component),float(radius),
+                int(kernel_kind),1.0e-6,
+            ],
+            device=device,
+        )
+    return particle_velocity,affine
+
+
+def launch_apic_p2g_faces(
+    particle_pos,
+    particle_mass,
+    particle_velocity,
+    affine,
+    cell_table,
+    grid_count,
+    grid_len,
+    radius,
+    kernel_kind,
+    device,
+):
+    cell_table.rebuild(particle_pos)
+    face_u=wp.empty(grid_count,dtype=float,device=device)
+    face_v=wp.empty(grid_count,dtype=float,device=device)
+    for component,face_values in ((0,face_u),(1,face_v)):
+        wp.launch(
+            apic_p2g_component_cell_train_kernel,
+            dim=grid_count,
+            inputs=[
+                particle_pos,particle_mass,particle_velocity,affine,
+                cell_table.cell_counts,cell_table.cell_particles,face_values,
+                grid_len,int(component),float(radius),int(kernel_kind),
+                MAX_CELL_PARTICLES,
+            ],
+            device=device,
+        )
+    return face_u,face_v
+
+
+def faces_to_matrices(face_u,face_v,grid_count,device):
+    face_u_matrix=wp.empty((grid_count,1),dtype=float,device=device)
+    face_v_matrix=wp.empty((grid_count,1),dtype=float,device=device)
+    wp.launch(
+        face_vector_to_matrix_kernel,
+        dim=grid_count,
+        inputs=[face_u,face_v,face_u_matrix,face_v_matrix,grid_count],
+        device=device,
+    )
+    return face_u_matrix,face_v_matrix
+
+
+def make_grid_output_from_faces(face_u,face_v,density,grid_count,grid_len,device):
+    grid_output=wp.empty((grid_count,3),dtype=float,device=device)
+    wp.launch(
+        faces_to_grid_output_kernel,
+        dim=grid_count,
+        inputs=[face_u,face_v,density,grid_output,grid_len],
+        device=device,
+    )
+    return grid_output
+
+
+def create_rollout_sample(rng,grid_len=None):
+    if grid_len is None:
+        grid_len=int(rng.choice(np.asarray(TRAIN_RESOLUTIONS,dtype=np.int32)))
+    teacher_grid_len=int(grid_len)*TEACHER_SCALE
+    student_sets=load_point_sets(grid_len)
+    teacher_sets=load_point_sets(teacher_grid_len)
+    student_count=min(SET_COUNT,student_sets.shape[0])
+    teacher_count=min(SET_COUNT,teacher_sets.shape[0])
+    student_set_id=int(rng.integers(0,student_count))
+    teacher_set_id=int(rng.integers(0,teacher_count))
+    student_translation=rng.random(2).astype(np.float64)
+    teacher_translation=rng.random(2).astype(np.float64)
+    points=np.mod(
+        np.asarray(student_sets[student_set_id],dtype=np.float64)+
+        student_translation,1.0
+    ).astype(np.float32)
+    teacher_points=np.mod(
+        np.asarray(teacher_sets[teacher_set_id],dtype=np.float64)+
+        teacher_translation,1.0
+    ).astype(np.float32)
+    particle_count=points.shape[0]
+    teacher_particle_count=teacher_points.shape[0]
+    masses,mass_feature=sample_masses(rng,particle_count)
+    teacher_masses,teacher_mass_feature=sample_masses(rng,teacher_particle_count)
+    kernel_index=int(rng.integers(0,len(DENSITY_KERNELS)))
+    kernel_name,kernel_radius=DENSITY_KERNELS[kernel_index]
+    kernel_kind=KERNEL_KIND_BY_NAME[kernel_name]
+    teacher_kernel_radius=float(kernel_radius)*float(TEACHER_SCALE)
+    field=sample_velocity_field(rng)
+    face_u,face_v=sample_staggered_faces(field,grid_len)
+    teacher_face_u,teacher_face_v=sample_staggered_faces(field,teacher_grid_len)
+    density=scatter_density(points,masses,grid_len,kernel_name,kernel_radius)
+    teacher_density=scatter_density(
+        teacher_points,teacher_masses,teacher_grid_len,
+        kernel_name,teacher_kernel_radius
+    )
+    return {
+        "grid_len":grid_len,
+        "grid_count":grid_len*grid_len,
+        "particle_count":particle_count,
+        "teacher_grid_len":teacher_grid_len,
+        "teacher_grid_count":teacher_grid_len*teacher_grid_len,
+        "teacher_particle_count":teacher_particle_count,
+        "set_id":student_set_id,
+        "teacher_set_id":teacher_set_id,
+        "translation":student_translation.astype(np.float32),
+        "teacher_translation":teacher_translation.astype(np.float32),
+        "kernel_name":kernel_name,
+        "kernel_radius":float(kernel_radius),
+        "teacher_kernel_radius":float(teacher_kernel_radius),
+        "kernel_kind":int(kernel_kind),
+        "points":points,
+        "teacher_points":teacher_points,
+        "masses":masses,
+        "mass_feature":mass_feature,
+        "teacher_masses":teacher_masses,
+        "teacher_mass_feature":teacher_mass_feature,
+        "face_u":face_u,
+        "face_v":face_v,
+        "teacher_face_u":teacher_face_u,
+        "teacher_face_v":teacher_face_v,
+        "density":density,
+        "teacher_density":teacher_density,
+    }
+
+
+def to_warp_rollout_sample(sample,device):
+    return {
+        "grid_len":sample["grid_len"],
+        "grid_count":sample["grid_count"],
+        "particle_count":sample["particle_count"],
+        "teacher_grid_len":sample["teacher_grid_len"],
+        "teacher_grid_count":sample["teacher_grid_count"],
+        "teacher_particle_count":sample["teacher_particle_count"],
+        "kernel_kind":sample["kernel_kind"],
+        "kernel_radius":sample["kernel_radius"],
+        "teacher_kernel_radius":sample["teacher_kernel_radius"],
+        "particle_pos0":wp.array(sample["points"],dtype=wp.vec2,device=device),
+        "teacher_particle_pos0":wp.array(
+            sample["teacher_points"],dtype=wp.vec2,device=device
+        ),
+        "particle_mass":wp.array(sample["masses"],dtype=float,device=device),
+        "particle_mass_feature":wp.array(
+            sample["mass_feature"],dtype=float,device=device
+        ),
+        "teacher_particle_mass":wp.array(
+            sample["teacher_masses"],dtype=float,device=device
+        ),
+        "teacher_particle_mass_feature":wp.array(
+            sample["teacher_mass_feature"],dtype=float,device=device
+        ),
+        "face_u0":wp.array(sample["face_u"],dtype=float,device=device),
+        "face_v0":wp.array(sample["face_v"],dtype=float,device=device),
+        "teacher_face_u0":wp.array(
+            sample["teacher_face_u"],dtype=float,device=device
+        ),
+        "teacher_face_v0":wp.array(
+            sample["teacher_face_v"],dtype=float,device=device
+        ),
+        "density0":wp.array(sample["density"],dtype=float,device=device),
+        "teacher_density0":wp.array(
+            sample["teacher_density"],dtype=float,device=device
+        ),
+    }
+
+
+def compute_teacher_states(sample,device,rollout_steps=ROLLOUT_STEPS):
+    grid_len=sample["grid_len"]
+    grid_count=sample["grid_count"]
+    particle_count=sample["particle_count"]
+    teacher_grid_len=sample["teacher_grid_len"]
+    teacher_grid_count=sample["teacher_grid_count"]
+    teacher_particle_count=sample["teacher_particle_count"]
+    kernel_kind=sample["kernel_kind"]
+    kernel_radius=sample["kernel_radius"]
+    teacher_kernel_radius=sample["teacher_kernel_radius"]
+    teacher_particle_pos=sample["teacher_particle_pos0"]
+    face_u=sample["teacher_face_u0"]
+    face_v=sample["teacher_face_v0"]
+    density=wp.empty(teacher_grid_count,dtype=float,device=device)
+    density_scatter=DensityScatterGpu(
+        device,teacher_particle_count,teacher_grid_count,teacher_grid_len,
+        teacher_kernel_radius,kernel_kind,
+    )
+    pressure=PressureProjectionTrain(device,teacher_grid_len)
+    cell_table=ParticleCellTable(
+        device,teacher_particle_count,teacher_grid_count,teacher_grid_len
+    )
+    grid_targets=[]
+    teacher_face_u_steps=[]
+    teacher_face_v_steps=[]
+    for step in range(int(rollout_steps)+1):
+        density_scatter.compute(
+            teacher_particle_pos,sample["teacher_particle_mass"],density
+        )
+        teacher_face_u_steps.append(face_u)
+        teacher_face_v_steps.append(face_v)
+        target_grid=wp.empty((grid_count,3),dtype=float,device=device)
+        wp.launch(
+            restrict_teacher_faces_kernel,
+            dim=grid_count,
+            inputs=[
+                face_u,face_v,density,target_grid,grid_len,teacher_grid_len,
+                TEACHER_SCALE,
+            ],
+            device=device,
+        )
+        grid_targets.append(target_grid)
+        if step==int(rollout_steps):
+            break
+        teacher_particle_velocity,affine=launch_apic_g2p(
+            teacher_particle_pos,face_u,face_v,teacher_particle_count,
+            teacher_grid_len,teacher_kernel_radius,kernel_kind,device
+        )
+        next_teacher_pos=wp.empty(
+            teacher_particle_count,dtype=wp.vec2,device=device
+        )
+        wp.launch(
+            advect_particles_train_kernel,
+            dim=teacher_particle_count,
+            inputs=[
+                teacher_particle_pos,teacher_particle_velocity,next_teacher_pos,
+                float(DT),teacher_particle_count,
+            ],
+            device=device,
+        )
+        teacher_particle_pos=next_teacher_pos
+        density_scatter.compute(
+            teacher_particle_pos,sample["teacher_particle_mass"],density
+        )
+        face_u_raw,face_v_raw=launch_apic_p2g_faces(
+            teacher_particle_pos,sample["teacher_particle_mass"],
+            teacher_particle_velocity,affine,cell_table,teacher_grid_count,
+            teacher_grid_len,teacher_kernel_radius,kernel_kind,device
+        )
+        face_u,face_v,_=pressure.project(face_u_raw,face_v_raw,density)
+    return teacher_face_u_steps,teacher_face_v_steps,grid_targets
+
+
+def compute_projected_loss_and_adjoint(
+    pressure,
+    face_u,
+    face_v,
+    density,
+    target_grid,
+    loss_terms,
+    loss_weights,
+    grid_count,
+    grid_len,
+    device,
+):
+    projected_face_u,projected_face_v,_=pressure.project(face_u,face_v,density)
+    projected_grid=wp.empty((grid_count,3),dtype=float,device=device)
+    projected_grid_grad=wp.empty((grid_count,3),dtype=float,device=device)
+    wp.launch(
+        projection_output_and_grad_kernel,
+        dim=grid_count,
+        inputs=[
+            projected_face_u,projected_face_v,density,target_grid,
+            projected_grid,projected_grid_grad,loss_terms,grid_len,
+            float(loss_weights[1]),float(loss_weights[2]),
+        ],
+        device=device,
+    )
+    p2g_output_grad=pressure.grid_output_adjoint(projected_grid_grad)
+    return projected_face_u,projected_face_v,projected_grid,p2g_output_grad
+
+
+def run_rollout_training_step(
+    model,
+    sample,
+    teacher_face_u_steps,
+    teacher_face_v_steps,
+    teacher_grid_targets,
+    loss_weights,
+    device,
+):
+    grid_len=sample["grid_len"]
+    grid_count=sample["grid_count"]
+    particle_count=sample["particle_count"]
+    kernel_kind=sample["kernel_kind"]
+    kernel_radius=sample["kernel_radius"]
+    particle_pos=sample["particle_pos0"]
+    face_u=sample["face_u0"]
+    face_v=sample["face_v0"]
+    density=wp.empty(grid_count,dtype=float,device=device)
+    density_scatter=DensityScatterGpu(
+        device,particle_count,grid_count,grid_len,kernel_radius,kernel_kind
+    )
+    density_scatter.compute(particle_pos,sample["particle_mass"],density)
+    particle_velocity=launch_kernel_g2p(
+        particle_pos,face_u,face_v,particle_count,grid_len,
+        kernel_radius,kernel_kind,device
+    )
+    face_u_matrix,face_v_matrix=faces_to_matrices(face_u,face_v,grid_count,device)
+    pressure=PressureProjectionTrain(device,grid_len)
+    neighbor_tables=GpuNeighborTables(
+        device,particle_count,grid_count,grid_len,ATTENTION_RADIUS_H,
+        P2G_MAX_CONTEXT,G2P_MAX_CONTEXT,MAX_CELL_PARTICLES,
+    )
+    loss_terms=wp.zeros(3,dtype=float,device=device,requires_grad=True)
+    incoming_grads={}
+    pred_particles=[]
+    pred_grids=[]
+    for step in range(1,ROLLOUT_STEPS+1):
+        with disabled_tape():
+            _,g2p_neighbors=neighbor_tables.rebuild(particle_pos)
+        pred_particle=model.g2p_with_neighbors_matrix_velocity(
+            particle_pos,particle_velocity,sample["particle_mass_feature"],
+            face_u_matrix,face_v_matrix,density,g2p_neighbors,
+            particle_count,grid_count,grid_len,G2P_MAX_CONTEXT,
+        )
+        with disabled_tape():
+            target_particle=launch_kernel_g2p(
+                particle_pos,teacher_face_u_steps[step-1],
+                teacher_face_v_steps[step-1],particle_count,
+                sample["teacher_grid_len"],sample["teacher_kernel_radius"],
+                kernel_kind,device
+            )
+            particle_grad=wp.empty((particle_count,2),dtype=float,device=device)
+            wp.launch(
+                particle_rollout_loss_kernel,
+                dim=particle_count,
+                inputs=[
+                    pred_particle,target_particle,
+                    sample["particle_mass"],particle_grad,loss_terms,
+                    particle_count,float(loss_weights[0]),
+                ],
+                device=device,
+            )
+        incoming_grads[pred_particle]=particle_grad
+        with disabled_tape():
+            next_particle_pos=wp.empty(particle_count,dtype=wp.vec2,device=device)
+            wp.launch(
+                advect_particles_train_kernel,
+                dim=particle_count,
+                inputs=[
+                    particle_pos,pred_particle,next_particle_pos,float(DT),
+                    particle_count,
+                ],
+                device=device,
+            )
+            particle_pos=next_particle_pos
+            particle_velocity=pred_particle
+            density_scatter.compute(particle_pos,sample["particle_mass"],density)
+            p2g_neighbors,_=neighbor_tables.rebuild(particle_pos)
+        pred_grid=model.p2g_with_neighbors_matrix_velocity(
+            particle_pos,particle_velocity,sample["particle_mass_feature"],
+            face_u_matrix,face_v_matrix,density,p2g_neighbors,
+            particle_count,grid_count,grid_len,P2G_MAX_CONTEXT,
+        )
+        with disabled_tape():
+            raw_face_u=wp.empty(grid_count,dtype=float,device=device)
+            raw_face_v=wp.empty(grid_count,dtype=float,device=device)
+            wp.launch(
+                grid_output_to_face_vectors_kernel,
+                dim=grid_count,
+                inputs=[
+                    pred_grid,raw_face_u,raw_face_v,density,grid_len,
+                ],
+                device=device,
+            )
+            projected_face_u,projected_face_v,projected_grid,p2g_grad=(
+                compute_projected_loss_and_adjoint(
+                    pressure,raw_face_u,raw_face_v,density,
+                    teacher_grid_targets[step],loss_terms,loss_weights,
+                    grid_count,grid_len,device
+                )
+            )
+        incoming_grads[pred_grid]=p2g_grad
+        with disabled_tape():
+            face_u=projected_face_u
+            face_v=projected_face_v
+            face_u_matrix,face_v_matrix=faces_to_matrices(
+                face_u,face_v,grid_count,device
+            )
+        pred_particles.append(pred_particle)
+        pred_grids.append(projected_grid)
+    total_loss=wp.zeros(1,dtype=float,device=device,requires_grad=True)
+    with disabled_tape():
+        wp.launch(
+            total_rollout_loss_kernel,
+            dim=1,
+            inputs=[
+                loss_terms,total_loss,float(loss_weights[0]),float(loss_weights[1]),
+                float(loss_weights[2]),
+            ],
+            device=device,
+        )
+    return loss_terms,total_loss,incoming_grads,pred_particles,pred_grids
+
+
 def create_sample(rng,grid_len=None):
     if grid_len is None:
         grid_len=int(rng.choice(np.asarray(TRAIN_RESOLUTIONS,dtype=np.int32)))
@@ -734,7 +2153,7 @@ def calibrate_loss_weights(sample_count=3,grid_len=None,seed=SEED,device=DEVICE)
     return report
 
 
-def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE):
+def train_roundtrip(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE):
     os.makedirs(CHECKPOINT_DIR,exist_ok=True)
     wp.init()
     rng=np.random.default_rng(seed)
@@ -770,11 +2189,61 @@ def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=L
         if epoch%int(save_interval)==0:
             path=save_checkpoint(model,epoch,loss_weights)
             print(f"checkpoint={path}")
-    final_path=save_checkpoint(
-        model,int(max_epochs),loss_weights,
-        os.path.join(CHECKPOINT_DIR,"model_latest.npz"),
-    )
-    print(f"latest_checkpoint={final_path}")
+    if int(max_epochs)>=int(save_interval):
+        final_path=save_checkpoint(
+            model,int(max_epochs),loss_weights,
+            os.path.join(CHECKPOINT_DIR,"model_latest.npz"),
+        )
+        print(f"latest_checkpoint={final_path}")
+    return model
+
+
+def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE):
+    os.makedirs(CHECKPOINT_DIR,exist_ok=True)
+    wp.init()
+    rng=np.random.default_rng(seed)
+    model=create_model(device,np.random.default_rng(seed+1))
+    params=model.parameters()
+    optimizer_state=create_optimizer_state(params,device)
+    start=time.perf_counter()
+    for epoch in range(1,int(max_epochs)+1):
+        sample_np=create_rollout_sample(rng)
+        sample=to_warp_rollout_sample(sample_np,device)
+        teacher_face_u_steps,teacher_face_v_steps,teacher_grid_targets=(
+            compute_teacher_states(sample,device,ROLLOUT_STEPS)
+        )
+        with wp.Tape() as tape:
+            loss_terms,total_loss,incoming_grads,_,_=run_rollout_training_step(
+                model,sample,teacher_face_u_steps,teacher_face_v_steps,
+                teacher_grid_targets,loss_weights,device
+            )
+        tape.backward(grads=incoming_grads)
+        lr=LR_INITIAL
+        if epoch>LR_SWITCH_EPOCH:
+            lr=LR_AFTER_SWITCH
+        adamw_step(params,optimizer_state,lr,epoch,device)
+        terms=loss_terms.numpy()
+        total=float(total_loss.numpy()[0])
+        tape.zero()
+        if epoch==1 or epoch%LOG_INTERVAL==0:
+            elapsed=time.perf_counter()-start
+            print(
+                f"epoch={epoch},lr={lr:.1e},total={total:.6e},"
+                f"Lp={float(terms[0]):.6e},Lu={float(terms[1]):.6e},"
+                f"Lrho={float(terms[2]):.6e},N={sample_np['grid_len']},"
+                f"Nt={sample_np['teacher_grid_len']},"
+                f"kernel={sample_np['kernel_name']}_R{sample_np['kernel_radius']:.1f},"
+                f"elapsed={elapsed:.1f}s"
+            )
+        if epoch%int(save_interval)==0:
+            path=save_checkpoint(model,epoch,loss_weights)
+            print(f"checkpoint={path}")
+    if int(max_epochs)>=int(save_interval):
+        final_path=save_checkpoint(
+            model,int(max_epochs),loss_weights,
+            os.path.join(CHECKPOINT_DIR,"model_latest.npz"),
+        )
+        print(f"latest_checkpoint={final_path}")
     return model
 
 

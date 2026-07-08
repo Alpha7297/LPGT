@@ -9,7 +9,7 @@ import numpy as np
 
 
 OUTPUT_DIR=os.path.join(os.path.dirname(os.path.abspath(__file__)),"outputs")
-GRID_RESOLUTIONS=(32,40,44,48,52,56,60,64,72)
+GRID_RESOLUTIONS=(32,40,44,48,52,56,60,64,72,160,200,220,240,280,320,360)
 SET_COUNT=16
 PARTICLES_PER_CELL=4
 SEED=0

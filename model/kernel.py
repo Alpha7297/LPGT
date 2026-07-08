@@ -24,6 +24,112 @@ def grid_id(x:int,y:int,grid_len:int):
 
 
 @wp.kernel
+def clear_neighbor_indices(
+    neighbor_indices:wp.array2d(dtype=int),
+    max_context:int,
+):
+    tid=wp.tid()
+    row=tid//max_context
+    col=tid-row*max_context
+    neighbor_indices[row,col]=-1
+
+
+@wp.kernel
+def build_particle_cell_table(
+    particle_pos:wp.array(dtype=wp.vec2),
+    cell_counts:wp.array(dtype=int),
+    cell_particles:wp.array2d(dtype=int),
+    cell_overflow:wp.array(dtype=int),
+    particle_count:int,
+    grid_len:int,
+    max_cell_particles:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        x=int(wp.floor(point[0]*float(grid_len)))%grid_len
+        y=int(wp.floor(point[1]*float(grid_len)))%grid_len
+        cell=grid_id(x,y,grid_len)
+        slot=wp.atomic_add(cell_counts,cell,1)
+        if slot<max_cell_particles:
+            cell_particles[cell,slot]=particle
+        else:
+            wp.atomic_add(cell_overflow,0,1)
+
+
+@wp.kernel
+def build_p2g_neighbor_indices_gpu(
+    particle_pos:wp.array(dtype=wp.vec2),
+    cell_counts:wp.array(dtype=int),
+    cell_particles:wp.array2d(dtype=int),
+    neighbor_indices:wp.array2d(dtype=int),
+    grid_len:int,
+    max_context:int,
+    radius_h:float,
+    max_cell_particles:int,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    h=1.0/float(grid_len)
+    center_x=(float(x)+0.5)*h
+    center_y=(float(y)+0.5)*h
+    search=int(wp.ceil(radius_h))+1
+    radius2=radius_h*radius_h
+    count=int(0)
+    for oy in range(-search,search+1):
+        cy=(y+oy)%grid_len
+        for ox in range(-search,search+1):
+            cx=(x+ox)%grid_len
+            cell=grid_id(cx,cy,grid_len)
+            cell_count=cell_counts[cell]
+            if cell_count>max_cell_particles:
+                cell_count=max_cell_particles
+            for slot in range(max_cell_particles):
+                if slot<cell_count:
+                    particle=cell_particles[cell,slot]
+                    point=particle_pos[particle]
+                    dx=periodic_delta(point[0],center_x)/h
+                    dy=periodic_delta(point[1],center_y)/h
+                    if dx*dx+dy*dy<radius2:
+                        if count<max_context:
+                            neighbor_indices[grid,count]=particle
+                        count+=1
+
+
+@wp.kernel
+def build_g2p_neighbor_indices_gpu(
+    particle_pos:wp.array(dtype=wp.vec2),
+    neighbor_indices:wp.array2d(dtype=int),
+    particle_count:int,
+    grid_len:int,
+    max_context:int,
+    radius_h:float,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        h=1.0/float(grid_len)
+        base_x=int(wp.floor(point[0]*float(grid_len)))%grid_len
+        base_y=int(wp.floor(point[1]*float(grid_len)))%grid_len
+        search=int(wp.ceil(radius_h))+1
+        radius2=radius_h*radius_h
+        count=int(0)
+        for oy in range(-search,search+1):
+            gy=(base_y+oy)%grid_len
+            center_y=(float(gy)+0.5)*h
+            for ox in range(-search,search+1):
+                gx=(base_x+ox)%grid_len
+                center_x=(float(gx)+0.5)*h
+                dx=periodic_delta(center_x,point[0])/h
+                dy=periodic_delta(center_y,point[1])/h
+                if dx*dx+dy*dy<radius2:
+                    if count<max_context:
+                        neighbor_indices[particle,count]=grid_id(gx,gy,grid_len)
+                    count+=1
+
+
+@wp.kernel
 def build_particle_features(
     particle_pos:wp.array(dtype=wp.vec2),
     particle_velocity:wp.array(dtype=wp.vec2),
@@ -239,6 +345,91 @@ def build_g2p_edges_from_indices(
         mask[particle,slot]=0
         for k in range(latent_dim+2):
             edge_features[edge,k]=0.0
+
+
+class GpuNeighborTables:
+    def __init__(
+        self,
+        device,
+        particle_count,
+        grid_count,
+        grid_len,
+        radius_h,
+        p2g_max_context,
+        g2p_max_context,
+        max_cell_particles,
+    ):
+        self.device=wp.get_device(device)
+        self.particle_count=int(particle_count)
+        self.grid_count=int(grid_count)
+        self.grid_len=int(grid_len)
+        self.radius_h=float(radius_h)
+        self.p2g_max_context=int(p2g_max_context)
+        self.g2p_max_context=int(g2p_max_context)
+        self.max_cell_particles=int(max_cell_particles)
+        self.p2g_neighbors=wp.empty(
+            (self.grid_count,self.p2g_max_context),
+            dtype=int,
+            device=self.device,
+        )
+        self.g2p_neighbors=wp.empty(
+            (self.particle_count,self.g2p_max_context),
+            dtype=int,
+            device=self.device,
+        )
+        self.cell_counts=wp.zeros(self.grid_count,dtype=int,device=self.device)
+        self.cell_particles=wp.empty(
+            (self.grid_count,self.max_cell_particles),
+            dtype=int,
+            device=self.device,
+        )
+        self.cell_overflow=wp.zeros(1,dtype=int,device=self.device)
+
+    def rebuild(self,particle_pos):
+        self.cell_counts.zero_()
+        self.cell_overflow.zero_()
+        wp.launch(
+            clear_neighbor_indices,
+            dim=self.grid_count*self.p2g_max_context,
+            inputs=[self.p2g_neighbors,self.p2g_max_context],
+            device=self.device,
+        )
+        wp.launch(
+            clear_neighbor_indices,
+            dim=self.particle_count*self.g2p_max_context,
+            inputs=[self.g2p_neighbors,self.g2p_max_context],
+            device=self.device,
+        )
+        wp.launch(
+            build_particle_cell_table,
+            dim=self.particle_count,
+            inputs=[
+                particle_pos,self.cell_counts,self.cell_particles,
+                self.cell_overflow,self.particle_count,self.grid_len,
+                self.max_cell_particles,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            build_p2g_neighbor_indices_gpu,
+            dim=self.grid_count,
+            inputs=[
+                particle_pos,self.cell_counts,self.cell_particles,
+                self.p2g_neighbors,self.grid_len,self.p2g_max_context,
+                self.radius_h,self.max_cell_particles,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            build_g2p_neighbor_indices_gpu,
+            dim=self.particle_count,
+            inputs=[
+                particle_pos,self.g2p_neighbors,self.particle_count,
+                self.grid_len,self.g2p_max_context,self.radius_h,
+            ],
+            device=self.device,
+        )
+        return self.p2g_neighbors,self.g2p_neighbors
 
 
 class AttentionTransferModel:
@@ -584,6 +775,54 @@ class AttentionTransferModel:
         max_context,
     ):
         _,particle_latent=self.encode_particles(
+            particle_pos,particle_velocity,particle_mass_feature,
+            particle_count,grid_len
+        )
+        _,grid_latent=self.encode_grids(face_u,face_v,grid_density,grid_count,grid_len)
+        edge_features=wp.empty(
+            (int(particle_count)*int(max_context),self.edge_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        mask=wp.empty(
+            (int(particle_count),int(max_context)),
+            dtype=int,
+            device=self.device,
+        )
+        wp.launch(
+            build_g2p_edges_from_indices,
+            dim=int(particle_count)*int(max_context),
+            inputs=[
+                particle_pos,grid_latent,neighbor_indices,edge_features,mask,
+                int(grid_len),int(max_context),self.latent_dim
+            ],
+            device=self.device,
+        )
+        attended=self.g2p_attention.forward(
+            particle_latent,edge_features,mask,particle_count,max_context
+        )
+        decoder_input=NN.concat2(
+            particle_latent,attended,
+            particle_count,self.latent_dim,self.latent_dim,self.device
+        )
+        return self.particle_decoder.forward(decoder_input,particle_count)
+
+    def g2p_with_neighbors_matrix_velocity(
+        self,
+        particle_pos,
+        particle_velocity,
+        particle_mass_feature,
+        face_u,
+        face_v,
+        grid_density,
+        neighbor_indices,
+        particle_count,
+        grid_count,
+        grid_len,
+        max_context,
+    ):
+        _,particle_latent=self.encode_particles_matrix_velocity(
             particle_pos,particle_velocity,particle_mass_feature,
             particle_count,grid_len
         )
