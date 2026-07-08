@@ -31,14 +31,16 @@ DEVICE="cuda:0"
 OUTPUT_DIR=os.path.join(ROOT,"outputs","model")
 CHECKPOINT_DIR=os.path.join(OUTPUT_DIR,"checkpoints")
 LOSS_WEIGHT_REPORT_PATH=os.path.join(OUTPUT_DIR,"loss_weights.json")
+GROUND_TRUTH_DIR=os.path.join(ROOT,"outputs","ground_truth")
+GROUND_TRUTH_MANIFEST_PATH=os.path.join(GROUND_TRUTH_DIR,"manifest.json")
 TRAIN_RESOLUTIONS=(40,48,56,64,72)
 SEED=20260707
 MAX_EPOCHS=30000
 CHECKPOINT_INTERVAL=500
-LOG_INTERVAL=50
-LR_INITIAL=1.0e-4
-LR_AFTER_SWITCH=1.0e-5
-LR_SWITCH_EPOCH=10000
+LOG_INTERVAL=10
+LR_INITIAL=3.0e-4
+LR_AFTER_SWITCH=5.0e-5
+LR_SWITCH_EPOCH=5000
 WEIGHT_DECAY=1.0e-5
 ADAM_BETA1=0.9
 ADAM_BETA2=0.999
@@ -46,6 +48,9 @@ ADAM_EPS=1.0e-8
 GRADIENT_CLIP=1.0
 LOSS_WEIGHTS=(1.0,1.0,1.0)
 ROLLOUT_STEPS=5
+WARMUP_EPOCHS=1000
+WARMUP_ROLLOUT_STEPS=2
+MINIBATCH_SIZE=4
 TEACHER_SCALE=5
 DT=0.01
 RHO0=1.0
@@ -1609,6 +1614,11 @@ def create_rollout_sample(rng,grid_len=None):
         "teacher_face_v":teacher_face_v,
         "density":density,
         "teacher_density":teacher_density,
+        "field_modes":field["modes"].astype(np.float32),
+        "field_amplitude":field["amplitude"].astype(np.float32),
+        "field_phase":field["phase"].astype(np.float32),
+        "field_uniform":field["uniform"].astype(np.float32),
+        "field_scale":np.asarray([field["scale"]],dtype=np.float32),
     }
 
 
@@ -1650,6 +1660,130 @@ def to_warp_rollout_sample(sample,device):
             sample["teacher_density"],dtype=float,device=device
         ),
     }
+
+
+def load_ground_truth_manifest(path=GROUND_TRUTH_MANIFEST_PATH):
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Missing {path};run python generate.py first"
+        )
+    with open(path,"r",encoding="utf-8") as file:
+        return json.load(file)
+
+
+def available_ground_truth_entries(manifest):
+    entries=[]
+    train_resolution_set=set(int(item) for item in TRAIN_RESOLUTIONS)
+    for entry in manifest.get("resolutions",[]):
+        grid_len=int(entry["grid_len"])
+        sample_count=int(entry["sample_count"])
+        if grid_len in train_resolution_set and sample_count>0:
+            entries.append(entry)
+    if not entries:
+        raise ValueError(
+            "Ground truth manifest contains no usable training resolution"
+        )
+    return entries
+
+
+def ground_truth_sample_path(entry,sample_id):
+    pattern=entry["file_pattern"]
+    relative_path=pattern.format(sample_id=int(sample_id))
+    return os.path.join(GROUND_TRUTH_DIR,relative_path)
+
+
+def load_ground_truth_sample(rng,entries):
+    entry=entries[int(rng.integers(0,len(entries)))]
+    sample_count=int(entry["sample_count"])
+    sample_id=int(rng.integers(0,sample_count))
+    path=ground_truth_sample_path(entry,sample_id)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Missing ground truth sample {path}")
+    with np.load(path) as data:
+        teacher_face_u_steps=np.asarray(
+            data["teacher_face_u_steps"],dtype=np.float32
+        )
+        teacher_face_v_steps=np.asarray(
+            data["teacher_face_v_steps"],dtype=np.float32
+        )
+        teacher_grid_targets=np.asarray(
+            data["teacher_grid_targets"],dtype=np.float32
+        )
+        sample={
+            "path":path,
+            "sample_id":int(np.asarray(data["sample_id"]).reshape(-1)[0]),
+            "grid_len":int(np.asarray(data["grid_len"]).reshape(-1)[0]),
+            "grid_count":int(np.asarray(data["grid_count"]).reshape(-1)[0]),
+            "particle_count":int(
+                np.asarray(data["particle_count"]).reshape(-1)[0]
+            ),
+            "teacher_grid_len":int(
+                np.asarray(data["teacher_grid_len"]).reshape(-1)[0]
+            ),
+            "teacher_grid_count":int(
+                np.asarray(data["teacher_grid_count"]).reshape(-1)[0]
+            ),
+            "teacher_particle_count":int(
+                np.asarray(data["teacher_particle_count"]).reshape(-1)[0]
+            ),
+            "set_id":int(np.asarray(data["set_id"]).reshape(-1)[0]),
+            "teacher_set_id":int(
+                np.asarray(data["teacher_set_id"]).reshape(-1)[0]
+            ),
+            "translation":np.asarray(data["translation"],dtype=np.float32),
+            "teacher_translation":np.asarray(
+                data["teacher_translation"],dtype=np.float32
+            ),
+            "kernel_name":str(np.asarray(data["kernel_name"]).item()),
+            "kernel_radius":float(
+                np.asarray(data["kernel_radius"]).reshape(-1)[0]
+            ),
+            "teacher_kernel_radius":float(
+                np.asarray(data["teacher_kernel_radius"]).reshape(-1)[0]
+            ),
+            "kernel_kind":int(
+                np.asarray(data["kernel_kind"]).reshape(-1)[0]
+            ),
+            "points":np.asarray(data["points"],dtype=np.float32),
+            "teacher_points":np.asarray(data["teacher_points"],dtype=np.float32),
+            "masses":np.asarray(data["masses"],dtype=np.float32),
+            "mass_feature":np.asarray(data["mass_feature"],dtype=np.float32),
+            "teacher_masses":np.asarray(
+                data["teacher_masses"],dtype=np.float32
+            ),
+            "teacher_mass_feature":np.asarray(
+                data["teacher_mass_feature"],dtype=np.float32
+            ),
+            "face_u":np.asarray(data["face_u0"],dtype=np.float32),
+            "face_v":np.asarray(data["face_v0"],dtype=np.float32),
+            "teacher_face_u":teacher_face_u_steps[0],
+            "teacher_face_v":teacher_face_v_steps[0],
+            "density":np.asarray(data["density0"],dtype=np.float32),
+            "teacher_density":np.asarray(
+                data["teacher_density0"],dtype=np.float32
+            ),
+            "teacher_face_u_steps":teacher_face_u_steps,
+            "teacher_face_v_steps":teacher_face_v_steps,
+            "teacher_grid_targets":teacher_grid_targets,
+        }
+    return sample
+
+
+def to_warp_ground_truth_sample(sample,device):
+    warp_sample=to_warp_rollout_sample(sample,device)
+    teacher_face_u_steps=[
+        wp.array(item,dtype=float,device=device)
+        for item in sample["teacher_face_u_steps"]
+    ]
+    teacher_face_v_steps=[
+        wp.array(item,dtype=float,device=device)
+        for item in sample["teacher_face_v_steps"]
+    ]
+    teacher_grid_targets=[
+        wp.array(item,dtype=float,device=device)
+        for item in sample["teacher_grid_targets"]
+    ]
+    return warp_sample,teacher_face_u_steps,teacher_face_v_steps,teacher_grid_targets
 
 
 def compute_teacher_states(sample,device,rollout_steps=ROLLOUT_STEPS):
@@ -1725,6 +1859,12 @@ def compute_teacher_states(sample,device,rollout_steps=ROLLOUT_STEPS):
     return teacher_face_u_steps,teacher_face_v_steps,grid_targets
 
 
+def rollout_steps_for_epoch(epoch):
+    if int(epoch)<=WARMUP_EPOCHS:
+        return WARMUP_ROLLOUT_STEPS
+    return ROLLOUT_STEPS
+
+
 def compute_projected_loss_and_adjoint(
     pressure,
     face_u,
@@ -1762,6 +1902,7 @@ def run_rollout_training_step(
     teacher_grid_targets,
     loss_weights,
     device,
+    rollout_steps=ROLLOUT_STEPS,
 ):
     grid_len=sample["grid_len"]
     grid_count=sample["grid_count"]
@@ -1790,7 +1931,7 @@ def run_rollout_training_step(
     incoming_grads={}
     pred_particles=[]
     pred_grids=[]
-    for step in range(1,ROLLOUT_STEPS+1):
+    for step in range(1,int(rollout_steps)+1):
         with disabled_tape():
             _,g2p_neighbors=neighbor_tables.rebuild(particle_pos)
         pred_particle=model.g2p_with_neighbors_matrix_velocity(
@@ -2198,41 +2339,62 @@ def train_roundtrip(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss
     return model
 
 
-def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE):
+def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE,minibatch_size=MINIBATCH_SIZE):
     os.makedirs(CHECKPOINT_DIR,exist_ok=True)
     wp.init()
     rng=np.random.default_rng(seed)
+    manifest=load_ground_truth_manifest()
+    entries=available_ground_truth_entries(manifest)
     model=create_model(device,np.random.default_rng(seed+1))
     params=model.parameters()
     optimizer_state=create_optimizer_state(params,device)
     start=time.perf_counter()
     for epoch in range(1,int(max_epochs)+1):
-        sample_np=create_rollout_sample(rng)
-        sample=to_warp_rollout_sample(sample_np,device)
-        teacher_face_u_steps,teacher_face_v_steps,teacher_grid_targets=(
-            compute_teacher_states(sample,device,ROLLOUT_STEPS)
+        rollout_steps=rollout_steps_for_epoch(epoch)
+        batch_count=int(minibatch_size)
+        if batch_count<=0:
+            raise ValueError("minibatch_size must be positive")
+        scaled_loss_weights=tuple(
+            float(weight)/float(batch_count) for weight in loss_weights
         )
+        batch_records=[]
+        batch_incoming_grads={}
         with wp.Tape() as tape:
-            loss_terms,total_loss,incoming_grads,_,_=run_rollout_training_step(
-                model,sample,teacher_face_u_steps,teacher_face_v_steps,
-                teacher_grid_targets,loss_weights,device
-            )
-        tape.backward(grads=incoming_grads)
+            for batch_index in range(batch_count):
+                sample_np=load_ground_truth_sample(rng,entries)
+                sample,teacher_face_u_steps,teacher_face_v_steps,teacher_grid_targets=(
+                    to_warp_ground_truth_sample(sample_np,device)
+                )
+                loss_terms,total_loss,incoming_grads,_,_=run_rollout_training_step(
+                    model,sample,teacher_face_u_steps,teacher_face_v_steps,
+                    teacher_grid_targets,scaled_loss_weights,device,rollout_steps
+                )
+                batch_incoming_grads.update(incoming_grads)
+                batch_records.append((sample_np,loss_terms,total_loss))
+        tape.backward(grads=batch_incoming_grads)
         lr=LR_INITIAL
         if epoch>LR_SWITCH_EPOCH:
             lr=LR_AFTER_SWITCH
         adamw_step(params,optimizer_state,lr,epoch,device)
-        terms=loss_terms.numpy()
-        total=float(total_loss.numpy()[0])
+        terms=np.zeros(3,dtype=np.float64)
+        total=0.0
+        batch_summary=[]
+        for sample_np,loss_terms,total_loss in batch_records:
+            sample_terms=loss_terms.numpy().astype(np.float64)
+            terms+=sample_terms
+            total+=float(total_loss.numpy()[0])
+            batch_summary.append(
+                f"{sample_np['grid_len']}:{sample_np['sample_id']}"
+            )
+        terms=terms/float(batch_count)
         tape.zero()
         if epoch==1 or epoch%LOG_INTERVAL==0:
             elapsed=time.perf_counter()-start
             print(
                 f"epoch={epoch},lr={lr:.1e},total={total:.6e},"
                 f"Lp={float(terms[0]):.6e},Lu={float(terms[1]):.6e},"
-                f"Lrho={float(terms[2]):.6e},N={sample_np['grid_len']},"
-                f"Nt={sample_np['teacher_grid_len']},"
-                f"kernel={sample_np['kernel_name']}_R{sample_np['kernel_radius']:.1f},"
+                f"Lrho={float(terms[2]):.6e},steps={rollout_steps},"
+                f"minibatch={batch_count},samples={';'.join(batch_summary)},"
                 f"elapsed={elapsed:.1f}s"
             )
         if epoch%int(save_interval)==0:
