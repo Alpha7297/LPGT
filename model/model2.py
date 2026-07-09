@@ -13,7 +13,7 @@ from model import train
 
 
 KERNEL_NAME="biweight"
-KERNEL_RADIUS=2.5
+KERNEL_RADIUS=1.5
 
 
 @wp.func
@@ -77,7 +77,7 @@ def pic_g2p_component_kernel(
     else:
         base_x=int(wp.floor(point_h[0]-0.5))
         base_y=int(wp.floor(point_h[1]))
-    search=int(wp.ceil(radius))+1
+    search=int(wp.ceil(radius))
     numerator=float(0.0)
     denominator=float(0.0)
     for oy in range(-search,search+1):

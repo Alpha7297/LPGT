@@ -74,7 +74,7 @@ def build_p2g_neighbor_indices_gpu(
     h=1.0/float(grid_len)
     center_x=(float(x)+0.5)*h
     center_y=(float(y)+0.5)*h
-    search=int(wp.ceil(radius_h))+1
+    search=int(wp.ceil(radius_h))
     radius2=radius_h*radius_h
     count=int(0)
     for oy in range(-search,search+1):
@@ -112,7 +112,7 @@ def build_g2p_neighbor_indices_gpu(
         h=1.0/float(grid_len)
         base_x=int(wp.floor(point[0]*float(grid_len)))%grid_len
         base_y=int(wp.floor(point[1]*float(grid_len)))%grid_len
-        search=int(wp.ceil(radius_h))+1
+        search=int(wp.ceil(radius_h))
         radius2=radius_h*radius_h
         count=int(0)
         for oy in range(-search,search+1):

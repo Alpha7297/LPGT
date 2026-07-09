@@ -50,7 +50,6 @@ LOSS_WEIGHTS=(1.0,1.0,1.0)
 ROLLOUT_STEPS=5
 WARMUP_EPOCHS=1000
 WARMUP_ROLLOUT_STEPS=2
-MINIBATCH_SIZE=1
 TEACHER_SCALE=5
 DT=0.01
 RHO0=1.0
@@ -67,7 +66,7 @@ UNIFORM_VELOCITY_AMPLITUDE=0.25
 FOURIER_MODE_COUNT_LOW=4
 FOURIER_MODE_COUNT_HIGH=4
 FOURIER_NORMALIZATION_GRID=128
-ATTENTION_RADIUS_H=2.5
+KERNEL_RADIUS_H=1.5
 P2G_MAX_CONTEXT=192
 G2P_MAX_CONTEXT=64
 PARTICLE_FEATURE_DIM=5
@@ -80,11 +79,10 @@ VALUE_DIM=8
 PARTICLE_OUTPUT_DIM=2
 GRID_OUTPUT_DIM=3
 DENSITY_KERNELS=(
-    ("biweight",2.5),
-    ("tent",2.5),
-    ("quadratic_bspline",2.5),
-    ("epanechnikov",2.0),
-    ("tent",2.0),
+    ("biweight",KERNEL_RADIUS_H),
+    ("tent",KERNEL_RADIUS_H),
+    ("quadratic_bspline",KERNEL_RADIUS_H),
+    ("epanechnikov",KERNEL_RADIUS_H),
 )
 KERNEL_KIND_BY_NAME={
     "tent":0,
@@ -324,7 +322,7 @@ def scatter_density_weight_sum_kernel(
         base_y=int(wp.floor(scaled_y))
         frac_x=scaled_x-float(base_x)
         frac_y=scaled_y-float(base_y)
-        search=int(wp.ceil(radius))+1
+        search=int(wp.ceil(radius))
         total=float(0.0)
         for oy in range(-search,search+1):
             wy=train_kernel_1d(frac_y-float(oy),radius,kernel_kind)
@@ -354,7 +352,7 @@ def scatter_density_kernel(
         base_y=int(wp.floor(scaled_y))
         frac_x=scaled_x-float(base_x)
         frac_y=scaled_y-float(base_y)
-        search=int(wp.ceil(radius))+1
+        search=int(wp.ceil(radius))
         inverse_weight=1.0/wp.max(weight_sum[particle],1.0e-20)
         for oy in range(-search,search+1):
             wy=train_kernel_1d(frac_y-float(oy),radius,kernel_kind)
@@ -405,7 +403,7 @@ def kernel_g2p_component_kernel(
         else:
             base_x=int(wp.floor(point_h[0]-0.5))
             base_y=int(wp.floor(point_h[1]))
-        search=int(wp.ceil(radius))+1
+        search=int(wp.ceil(radius))
         numerator=float(0.0)
         denominator=float(0.0)
         for oy in range(-search,search+1):
@@ -453,7 +451,7 @@ def kernel_g2p_component_batch_kernel(
         else:
             base_x=int(wp.floor(point_h[0]-0.5))
             base_y=int(wp.floor(point_h[1]))
-        search=int(wp.ceil(radius))+1
+        search=int(wp.ceil(radius))
         numerator=float(0.0)
         denominator=float(0.0)
         for oy in range(-search,search+1):
@@ -501,7 +499,7 @@ def apic_g2p_component_train_kernel(
         else:
             base_x=int(wp.floor(point_h[0]-0.5))
             base_y=int(wp.floor(point_h[1]))
-        search=int(wp.ceil(radius))+1
+        search=int(wp.ceil(radius))
         m00=float(0.0)
         m01=float(0.0)
         m02=float(0.0)
@@ -589,7 +587,7 @@ def apic_g2p_component_train_batch_kernel(
         else:
             base_x=int(wp.floor(point_h[0]-0.5))
             base_y=int(wp.floor(point_h[1]))
-        search=int(wp.ceil(radius))+1
+        search=int(wp.ceil(radius))
         m00=float(0.0)
         m01=float(0.0)
         m02=float(0.0)
@@ -741,7 +739,7 @@ def apic_p2g_component_cell_train_kernel(
     center_y=train_face_center_y(gy,component)/float(grid_len)
     base_x=int(wp.floor(center_x*float(grid_len)))%grid_len
     base_y=int(wp.floor(center_y*float(grid_len)))%grid_len
-    search=int(wp.ceil(radius))+1
+    search=int(wp.ceil(radius))
     numerator=float(0.0)
     denominator=float(0.0)
     for oy in range(-search,search+1):
@@ -804,7 +802,7 @@ def apic_p2g_component_cell_train_batch_kernel(
     center_y=train_face_center_y(gy,component)/float(grid_len)
     base_x=int(wp.floor(center_x*float(grid_len)))%grid_len
     base_y=int(wp.floor(center_y*float(grid_len)))%grid_len
-    search=int(wp.ceil(radius))+1
+    search=int(wp.ceil(radius))
     numerator=float(0.0)
     denominator=float(0.0)
     for oy in range(-search,search+1):
@@ -863,7 +861,7 @@ def kernel_p2g_component_cell_train_kernel(
     center_y=train_face_center_y(gy,component)/float(grid_len)
     base_x=int(wp.floor(center_x*float(grid_len)))%grid_len
     base_y=int(wp.floor(center_y*float(grid_len)))%grid_len
-    search=int(wp.ceil(radius))+1
+    search=int(wp.ceil(radius))
     numerator=float(0.0)
     denominator=float(0.0)
     for oy in range(-search,search+1):
@@ -920,7 +918,7 @@ def kernel_p2g_component_cell_train_batch_kernel(
     center_y=train_face_center_y(gy,component)/float(grid_len)
     base_x=int(wp.floor(center_x*float(grid_len)))%grid_len
     base_y=int(wp.floor(center_y*float(grid_len)))%grid_len
-    search=int(wp.ceil(radius))+1
+    search=int(wp.ceil(radius))
     numerator=float(0.0)
     denominator=float(0.0)
     for oy in range(-search,search+1):
@@ -1397,8 +1395,14 @@ def sample_truncated_normal(rng,count):
 def sample_masses(rng,count):
     eta=sample_truncated_normal(rng,count)
     masses=eta/np.sum(eta)
-    mass_feature=masses*float(count)
+    mass_feature=eta
     return masses.astype(np.float32),mass_feature.astype(np.float32)
+
+
+def uniform_masses(count):
+    eta=np.ones(int(count),dtype=np.float64)
+    masses=eta/np.sum(eta)
+    return masses.astype(np.float32),eta.astype(np.float32)
 
 
 def scatter_density(points,masses,grid_len,kernel_name,radius):
@@ -1409,7 +1413,7 @@ def scatter_density(points,masses,grid_len,kernel_name,radius):
     base_y=np.floor(scaled[:,1]).astype(np.int64)
     frac_x=scaled[:,0]-base_x
     frac_y=scaled[:,1]-base_y
-    max_offset=int(np.ceil(radius))+1
+    max_offset=int(np.ceil(radius))
     offsets=range(-max_offset,max_offset+1)
     weight_sum=np.zeros(points.shape[0],dtype=np.float64)
     for offset_y in offsets:
@@ -1549,7 +1553,7 @@ def build_p2g_neighbor_indices(points,grid_len,radius_h,max_context):
     cell_lists=build_cell_lists(points,grid_len)
     grid_count=grid_len*grid_len
     neighbors=np.full((grid_count,max_context),-1,dtype=np.int32)
-    search=int(np.ceil(radius_h))+1
+    search=int(np.ceil(radius_h))
     radius2=radius_h*radius_h
     total=0
     maximum=0
@@ -1587,7 +1591,7 @@ def build_p2g_neighbor_indices(points,grid_len,radius_h,max_context):
 def build_g2p_neighbor_indices(points,grid_len,radius_h,max_context):
     particle_count=points.shape[0]
     neighbors=np.full((particle_count,max_context),-1,dtype=np.int32)
-    search=int(np.ceil(radius_h))+1
+    search=int(np.ceil(radius_h))
     radius2=radius_h*radius_h
     total=0
     maximum=0
@@ -2515,7 +2519,7 @@ def run_rollout_training_step(
     face_u_matrix,face_v_matrix=faces_to_matrices(face_u,face_v,grid_count,device)
     pressure=PressureProjectionTrain(device,grid_len)
     neighbor_tables=GpuNeighborTables(
-        device,particle_count,grid_count,grid_len,ATTENTION_RADIUS_H,
+        device,particle_count,grid_count,grid_len,kernel_radius,
         P2G_MAX_CONTEXT,G2P_MAX_CONTEXT,MAX_CELL_PARTICLES,
     )
     loss_terms=wp.zeros(3,dtype=float,device=device,requires_grad=True)
@@ -2628,10 +2632,10 @@ def create_sample(rng,grid_len=None):
     face_u,face_v=sample_staggered_faces(field,grid_len)
     grid_target=make_grid_target(face_u,face_v,density,grid_len)
     p2g_neighbors,p2g_stats=build_p2g_neighbor_indices(
-        points,grid_len,ATTENTION_RADIUS_H,P2G_MAX_CONTEXT
+        points,grid_len,kernel_radius,P2G_MAX_CONTEXT
     )
     g2p_neighbors,g2p_stats=build_g2p_neighbor_indices(
-        points,grid_len,ATTENTION_RADIUS_H,G2P_MAX_CONTEXT
+        points,grid_len,kernel_radius,G2P_MAX_CONTEXT
     )
     return {
         "grid_len":grid_len,
@@ -2720,97 +2724,6 @@ def create_one_step_sample(rng,grid_len=None,kernel_choice=None):
     }
 
 
-def create_one_step_batch_sample(rng,batch_count,grid_len=None):
-    batch_count=int(batch_count)
-    if batch_count<=0:
-        raise ValueError("batch_count must be positive")
-    if grid_len is None:
-        grid_len=int(rng.choice(np.asarray(TRAIN_RESOLUTIONS,dtype=np.int32)))
-    kernel_index=int(rng.integers(0,len(DENSITY_KERNELS)))
-    kernel_choice=DENSITY_KERNELS[kernel_index]
-    samples=[
-        create_one_step_sample(rng,grid_len,kernel_choice)
-        for _ in range(batch_count)
-    ]
-    grid_count_per_sample=grid_len*grid_len
-    particle_count_per_sample=samples[0]["particle_count"]
-    points=[]
-    masses=[]
-    mass_feature=[]
-    particle_velocity_exact=[]
-    face_u=[]
-    face_v=[]
-    grid_density=[]
-    p2g_density_input=[]
-    p2g_neighbors=[]
-    g2p_neighbors=[]
-    p2g_stats=[]
-    g2p_stats=[]
-    set_ids=[]
-    translations=[]
-    for batch_index,sample in enumerate(samples):
-        if sample["particle_count"]!=particle_count_per_sample:
-            raise ValueError("All batch samples must have the same particle count")
-        particle_offset=batch_index*particle_count_per_sample
-        grid_offset=batch_index*grid_count_per_sample
-        local_p2g,local_p2g_stats=build_p2g_neighbor_indices(
-            sample["points"],grid_len,ATTENTION_RADIUS_H,P2G_MAX_CONTEXT
-        )
-        local_g2p,local_g2p_stats=build_g2p_neighbor_indices(
-            sample["points"],grid_len,ATTENTION_RADIUS_H,G2P_MAX_CONTEXT
-        )
-        local_p2g=local_p2g.copy()
-        local_g2p=local_g2p.copy()
-        p2g_valid=local_p2g>=0
-        g2p_valid=local_g2p>=0
-        local_p2g[p2g_valid]+=particle_offset
-        local_g2p[g2p_valid]+=grid_offset
-        points.append(sample["points"])
-        masses.append(sample["masses"])
-        mass_feature.append(sample["mass_feature"])
-        particle_velocity_exact.append(sample["particle_velocity_exact"])
-        face_u.append(sample["face_u"])
-        face_v.append(sample["face_v"])
-        grid_density.append(sample["grid_density"])
-        p2g_density_input.append(sample["p2g_density_input"])
-        p2g_neighbors.append(local_p2g)
-        g2p_neighbors.append(local_g2p)
-        p2g_stats.append(local_p2g_stats)
-        g2p_stats.append(local_g2p_stats)
-        set_ids.append(sample["set_id"])
-        translations.append(sample["translation"])
-    kernel_name,kernel_radius=kernel_choice
-    return {
-        "batch_count":batch_count,
-        "grid_len":grid_len,
-        "grid_count_per_sample":grid_count_per_sample,
-        "particle_count_per_sample":particle_count_per_sample,
-        "grid_count":grid_count_per_sample*batch_count,
-        "particle_count":particle_count_per_sample*batch_count,
-        "set_ids":set_ids,
-        "translations":np.stack(translations,axis=0),
-        "kernel_name":kernel_name,
-        "kernel_radius":float(kernel_radius),
-        "kernel_kind":int(KERNEL_KIND_BY_NAME[kernel_name]),
-        "points":np.concatenate(points,axis=0).astype(np.float32),
-        "masses":np.concatenate(masses,axis=0).astype(np.float32),
-        "mass_feature":np.concatenate(mass_feature,axis=0).astype(np.float32),
-        "particle_velocity_exact":np.concatenate(
-            particle_velocity_exact,axis=0
-        ).astype(np.float32),
-        "face_u":np.concatenate(face_u,axis=0).astype(np.float32),
-        "face_v":np.concatenate(face_v,axis=0).astype(np.float32),
-        "grid_density":np.concatenate(grid_density,axis=0).astype(np.float32),
-        "p2g_density_input":np.concatenate(
-            p2g_density_input,axis=0
-        ).astype(np.float32),
-        "p2g_neighbors":np.concatenate(p2g_neighbors,axis=0).astype(np.int32),
-        "g2p_neighbors":np.concatenate(g2p_neighbors,axis=0).astype(np.int32),
-        "p2g_stats":p2g_stats,
-        "g2p_stats":g2p_stats,
-    }
-
-
 def to_warp_one_step_sample(sample,device):
     grid_count=sample["grid_count"]
     particle_count=sample["particle_count"]
@@ -2868,10 +2781,10 @@ def to_warp_one_step_sample(sample,device):
         sample["face_u"],sample["face_v"],sample["grid_density"],grid_len
     )
     p2g_neighbors,p2g_stats=build_p2g_neighbor_indices(
-        sample["points"],grid_len,ATTENTION_RADIUS_H,P2G_MAX_CONTEXT
+        sample["points"],grid_len,kernel_radius,P2G_MAX_CONTEXT
     )
     g2p_neighbors,g2p_stats=build_g2p_neighbor_indices(
-        sample["points"],grid_len,ATTENTION_RADIUS_H,G2P_MAX_CONTEXT
+        sample["points"],grid_len,kernel_radius,G2P_MAX_CONTEXT
     )
     face_u_matrix,face_v_matrix=faces_to_matrices(
         warp_sample["face_u0"],warp_sample["face_v0"],grid_count,device
@@ -2895,109 +2808,6 @@ def to_warp_one_step_sample(sample,device):
     })
     sample["p2g_stats"]=p2g_stats
     sample["g2p_stats"]=g2p_stats
-    return warp_sample
-
-
-def to_warp_one_step_batch_sample(sample,device):
-    grid_count=sample["grid_count"]
-    particle_count=sample["particle_count"]
-    grid_len=sample["grid_len"]
-    grid_count_per_sample=sample["grid_count_per_sample"]
-    particle_count_per_sample=sample["particle_count_per_sample"]
-    kernel_radius=sample["kernel_radius"]
-    kernel_kind=sample["kernel_kind"]
-    warp_sample={
-        "batch_count":sample["batch_count"],
-        "grid_len":grid_len,
-        "grid_count":grid_count,
-        "particle_count":particle_count,
-        "grid_count_per_sample":grid_count_per_sample,
-        "particle_count_per_sample":particle_count_per_sample,
-        "kernel_kind":kernel_kind,
-        "kernel_radius":kernel_radius,
-        "particle_pos0":wp.array(sample["points"],dtype=wp.vec2,device=device),
-        "particle_mass":wp.array(sample["masses"],dtype=float,device=device),
-        "particle_mass_feature":wp.array(
-            sample["mass_feature"],dtype=float,device=device
-        ),
-        "particle_velocity_exact":wp.array(
-            sample["particle_velocity_exact"],dtype=float,device=device
-        ),
-        "face_u0":wp.array(sample["face_u"],dtype=float,device=device),
-        "face_v0":wp.array(sample["face_v"],dtype=float,device=device),
-        "p2g_density_input":wp.array(
-            sample["p2g_density_input"],dtype=float,device=device
-        ),
-        "density_target":wp.array(sample["grid_density"],dtype=float,device=device),
-        "p2g_neighbors":wp.array(sample["p2g_neighbors"],dtype=int,device=device),
-        "g2p_neighbors":wp.array(sample["g2p_neighbors"],dtype=int,device=device),
-    }
-    particle_velocity0=launch_kernel_g2p_batch(
-        warp_sample["particle_pos0"],
-        warp_sample["face_u0"],
-        warp_sample["face_v0"],
-        particle_count,
-        grid_len,
-        kernel_radius,
-        kernel_kind,
-        particle_count_per_sample,
-        grid_count_per_sample,
-        device,
-    )
-    cell_table=ParticleCellTableBatch(
-        device,particle_count,grid_count,grid_len,
-        particle_count_per_sample,grid_count_per_sample
-    )
-    p2g_face_u,p2g_face_v=launch_kernel_p2g_faces_batch(
-        warp_sample["particle_pos0"],
-        warp_sample["particle_mass"],
-        warp_sample["particle_velocity_exact"],
-        cell_table,
-        grid_count,
-        grid_len,
-        kernel_radius,
-        kernel_kind,
-        grid_count_per_sample,
-        device,
-    )
-    p2g_grid0=make_grid_output_from_faces_batch(
-        p2g_face_u,p2g_face_v,warp_sample["density_target"],
-        grid_count,grid_len,grid_count_per_sample,device
-    )
-    grid_targets=[]
-    for batch_index in range(sample["batch_count"]):
-        start=batch_index*grid_count_per_sample
-        end=start+grid_count_per_sample
-        grid_targets.append(
-            make_grid_target(
-                sample["face_u"][start:end],
-                sample["face_v"][start:end],
-                sample["grid_density"][start:end],
-                grid_len,
-            )
-        )
-    face_u_matrix,face_v_matrix=faces_to_matrices(
-        warp_sample["face_u0"],warp_sample["face_v0"],grid_count,device
-    )
-    p2g_face_u_matrix,p2g_face_v_matrix=faces_to_matrices(
-        p2g_face_u,p2g_face_v,grid_count,device
-    )
-    warp_sample.update({
-        "particle_velocity0":particle_velocity0,
-        "particle_target":warp_sample["particle_velocity_exact"],
-        "p2g_grid0":p2g_grid0,
-        "g2p_density0":warp_sample["density_target"],
-        "p2g_density0":warp_sample["p2g_density_input"],
-        "grid_target":wp.array(
-            np.concatenate(grid_targets,axis=0).astype(np.float32),
-            dtype=float,
-            device=device,
-        ),
-        "face_u_matrix":face_u_matrix,
-        "face_v_matrix":face_v_matrix,
-        "p2g_face_u_matrix":p2g_face_u_matrix,
-        "p2g_face_v_matrix":p2g_face_v_matrix,
-    })
     return warp_sample
 
 
@@ -3045,38 +2855,6 @@ def run_one_step(model,sample):
         sample["grid_count"],
         sample["grid_len"],
         P2G_MAX_CONTEXT,
-    )
-    return pred_particle,pred_grid
-
-
-def run_one_step_batch(model,sample):
-    pred_particle=model.g2p_with_neighbors_matrix_velocity_batched(
-        sample["particle_pos0"],
-        sample["particle_velocity0"],
-        sample["particle_mass_feature"],
-        sample["face_u_matrix"],
-        sample["face_v_matrix"],
-        sample["g2p_density0"],
-        sample["g2p_neighbors"],
-        sample["particle_count"],
-        sample["grid_count"],
-        sample["grid_len"],
-        G2P_MAX_CONTEXT,
-        sample["grid_count_per_sample"],
-    )
-    pred_grid=model.p2g_with_neighbors_matrix_velocity_batched(
-        sample["particle_pos0"],
-        sample["particle_target"],
-        sample["particle_mass_feature"],
-        sample["p2g_face_u_matrix"],
-        sample["p2g_face_v_matrix"],
-        sample["p2g_density0"],
-        sample["p2g_neighbors"],
-        sample["particle_count"],
-        sample["grid_count"],
-        sample["grid_len"],
-        P2G_MAX_CONTEXT,
-        sample["grid_count_per_sample"],
     )
     return pred_particle,pred_grid
 
@@ -3352,7 +3130,7 @@ def train_roundtrip(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss
     return model
 
 
-def train_rollout(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE,minibatch_size=MINIBATCH_SIZE):
+def train_rollout(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE):
     os.makedirs(CHECKPOINT_DIR,exist_ok=True)
     wp.init()
     rng=np.random.default_rng(seed)
@@ -3364,44 +3142,22 @@ def train_rollout(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_w
     start=time.perf_counter()
     for epoch in range(1,int(max_epochs)+1):
         rollout_steps=rollout_steps_for_epoch(epoch)
-        batch_count=int(minibatch_size)
-        if batch_count<=0:
-            raise ValueError("minibatch_size must be positive")
-        scaled_loss_weights=(
-            float(loss_weights[0])/float(batch_count),
-            float(loss_weights[1]),
-            float(loss_weights[2]),
+        sample_np=load_ground_truth_sample(rng,entries)
+        sample,teacher_face_u_steps,teacher_face_v_steps,teacher_grid_targets=(
+            to_warp_ground_truth_sample(sample_np,device)
         )
-        batch_records=[]
-        batch_incoming_grads={}
         with wp.Tape() as tape:
-            for batch_index in range(batch_count):
-                sample_np=load_ground_truth_sample(rng,entries)
-                sample,teacher_face_u_steps,teacher_face_v_steps,teacher_grid_targets=(
-                    to_warp_ground_truth_sample(sample_np,device)
-                )
-                loss_terms,total_loss,incoming_grads,_,_=run_rollout_training_step(
-                    model,sample,teacher_face_u_steps,teacher_face_v_steps,
-                    teacher_grid_targets,scaled_loss_weights,device,rollout_steps
-                )
-                batch_incoming_grads.update(incoming_grads)
-                batch_records.append((sample_np,loss_terms,total_loss))
-        tape.backward(grads=batch_incoming_grads)
+            loss_terms,total_loss,incoming_grads,_,_=run_rollout_training_step(
+                model,sample,teacher_face_u_steps,teacher_face_v_steps,
+                teacher_grid_targets,loss_weights,device,rollout_steps
+            )
+        tape.backward(grads=incoming_grads)
         lr=LR_INITIAL
         if epoch>LR_SWITCH_EPOCH:
             lr=LR_AFTER_SWITCH
         adamw_step(params,optimizer_state,lr,epoch,device)
-        terms=np.zeros(3,dtype=np.float64)
-        total=0.0
-        batch_summary=[]
-        for sample_np,loss_terms,total_loss in batch_records:
-            sample_terms=loss_terms.numpy().astype(np.float64)
-            terms+=sample_terms
-            total+=float(total_loss.numpy()[0])
-            batch_summary.append(
-                f"{sample_np['grid_len']}:{sample_np['sample_id']}"
-            )
-        terms=terms/float(batch_count)
+        terms=loss_terms.numpy().astype(np.float64)
+        total=float(total_loss.numpy()[0])
         tape.zero()
         if epoch==1 or epoch%LOG_INTERVAL==0:
             elapsed=time.perf_counter()-start
@@ -3409,7 +3165,7 @@ def train_rollout(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_w
                 f"epoch={epoch},lr={lr:.1e},total={total:.6e},"
                 f"Lp={float(terms[0]):.6e},Lu={float(terms[1]):.6e},"
                 f"Lrho={float(terms[2]):.6e},steps={rollout_steps},"
-                f"minibatch={batch_count},samples={';'.join(batch_summary)},"
+                f"sample={sample_np['grid_len']}:{sample_np['sample_id']},"
                 f"elapsed={elapsed:.1f}s"
             )
         if epoch%int(save_interval)==0:
@@ -3424,7 +3180,7 @@ def train_rollout(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_w
     return model
 
 
-def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE,minibatch_size=MINIBATCH_SIZE):
+def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE):
     os.makedirs(CHECKPOINT_DIR,exist_ok=True)
     wp.init()
     rng=np.random.default_rng(seed)
@@ -3433,20 +3189,12 @@ def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=L
     optimizer_state=create_optimizer_state(params,device)
     start=time.perf_counter()
     for epoch in range(1,int(max_epochs)+1):
-        batch_count=int(minibatch_size)
-        if batch_count<=0:
-            raise ValueError("minibatch_size must be positive")
-        scaled_loss_weights=(
-            float(loss_weights[0])/float(batch_count),
-            float(loss_weights[1]),
-            float(loss_weights[2]),
-        )
-        sample_np=create_one_step_batch_sample(rng,batch_count)
-        sample=to_warp_one_step_batch_sample(sample_np,device)
+        sample_np=create_one_step_sample(rng)
+        sample=to_warp_one_step_sample(sample_np,device)
         with wp.Tape() as tape:
-            pred_particle,pred_grid=run_one_step_batch(model,sample)
+            pred_particle,pred_grid=run_one_step(model,sample)
             loss_terms,total_loss=compute_one_step_loss(
-                pred_particle,pred_grid,sample,scaled_loss_weights,device
+                pred_particle,pred_grid,sample,loss_weights,device
             )
         tape.backward(loss=total_loss)
         lr=LR_INITIAL
@@ -3454,27 +3202,18 @@ def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=L
             lr=LR_AFTER_SWITCH
         adamw_step(params,optimizer_state,lr,epoch,device)
         raw_terms=loss_terms.numpy().astype(np.float64)
-        terms=np.asarray(
-            [
-                raw_terms[0]/float(batch_count),
-                raw_terms[1],
-                raw_terms[2],
-            ],
-            dtype=np.float64,
-        )
+        terms=np.asarray(raw_terms,dtype=np.float64)
         total=float(total_loss.numpy()[0])
-        batch_summary=[
-            f"{sample_np['grid_len']}:{set_id}"
-            for set_id in sample_np["set_ids"]
-        ]
         tape.zero()
         if epoch==1 or epoch%LOG_INTERVAL==0:
             elapsed=time.perf_counter()-start
             print(
                 f"epoch={epoch},lr={lr:.1e},total={total:.6e},"
                 f"Lp={float(terms[0]):.6e},Lu={float(terms[1]):.6e},"
-                f"Lrho={float(terms[2]):.6e},steps=1,minibatch={batch_count},"
-                f"samples={';'.join(batch_summary)},elapsed={elapsed:.1f}s"
+                f"Lrho={float(terms[2]):.6e},steps=1,"
+                f"sample={sample_np['grid_len']}:{sample_np['set_id']},"
+                f"kernel={sample_np['kernel_name']}_R{sample_np['kernel_radius']:.1f},"
+                f"elapsed={elapsed:.1f}s"
             )
         if epoch%int(save_interval)==0:
             path=save_checkpoint(model,epoch,loss_weights)

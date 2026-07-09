@@ -2,7 +2,21 @@
 
 ## 1. 总体设定
 
-本模型直接使用纯 attention 完成粒子和 staggered grid 之间的信息传递，不再使用 PIC/APIC 作为 base transfer，也不再学习 PIC/APIC 残差。
+本模型使用 kernel transfer 给出局部低阶 baseline，再用 attention 学习残差修正。P2G 和 G2P 都使用同一个固定支撑半径：
+
+$$
+R=1.5h.
+$$
+
+训练时可以混合不同 kernel function 的形状，但所有 kernel 的支撑半径固定为 $1.5h$。attention 邻域也使用同一个支撑半径，不再额外定义独立的 attention radius。
+
+寻找 token 邻域时，整数 cell offset 的搜索范围固定为：
+
+$$
+\{-2,-1,0,1,2\}^2.
+$$
+
+最终是否进入邻域仍由周期距离 $\|r\|<1.5h$ 判定。
 
 二维 staggered grid 中，每个 cell 记为 $i=(a,b)$，cell center 为 $c_i$，网格间距为 $h$。速度采样在每条边的中心：
 
@@ -211,7 +225,7 @@ k_{ab}^{(h)}
 }.
 $$
 
-本模型的 cross attention 不使用 PIC kernel 权重，也不使用质量测度加权 softmax。注意力权重只由 query/key 相似度和 mask 决定。
+本模型的 cross attention 不使用 kernel 权重，也不使用质量测度加权 softmax。kernel 只用于构造 baseline transfer 和密度输入；attention 权重只由 query/key 相似度和 mask 决定。
 
 对每个 batch，先统计当前方向所有 target token 的最长邻域长度：
 
@@ -252,7 +266,7 @@ $$
 
 ## 5. Particle-to-Grid Cross Attention
 
-P2G 方向中，target 是 grid cell，context 是该 cell 局部半径 $R$ 内的粒子。
+P2G 方向中，target 是 grid cell，context 是该 cell 局部半径 $R=1.5h$ 内的粒子。这里的 $R$ 与 kernel function 的支撑半径一致。
 
 对 cell $i$，邻域定义为：
 
@@ -392,6 +406,19 @@ $$
 
 ### Grid Decoder
 
+P2G 先由粒子速度和质量经过当前 kernel 得到 grid baseline：
+
+$$
+y^{g,\mathrm{PIC}}_i
+=\left(
+u^{x,\mathrm{PIC}}_{i,R},
+u^{y,\mathrm{PIC}}_{i,U},
+\rho^{\mathrm{PIC}}_i
+\right).
+$$
+
+随后令当前 grid 速度和密度先等于该 PIC baseline。Grid Encoder 使用 baseline 的四个 face 速度和密度编码，Particle Encoder 使用输入粒子速度和质量编码。cross attention 连接 grid baseline token 和 particle token，decoder 只输出对 baseline 的残差。
+
 Grid Decoder 的输入是 grid 自身 latent 与 P2G attention 输出：
 
 $$
@@ -410,32 +437,36 @@ $$
 32\to32\to32\to3.
 $$
 
-输出为该 cell 拥有的两个 staggered face 速度和 cell 密度：
+Grid Decoder 输出该 cell 拥有的两个 staggered face 速度和 cell 密度的残差：
 
 $$
-\hat y_i^g
+\Delta y_i^g
 =
 \operatorname{GridDecoder}(\hat z_i^g)
 =
 \left(
-\hat u^x_{i,R},
-\hat u^y_{i,U},
-\hat\rho_i
+\Delta u^x_{i,R},
+\Delta u^y_{i,U},
+\Delta\rho_i
 \right)
 \in\mathbb R^3.
 $$
 
-这是直接预测结果，不再加 PIC base，不再输出残差：
+最终 grid 输出为：
 
 $$
-y_i^g=\hat y_i^g.
+y_i^g
+=
+y^{g,\mathrm{PIC}}_i
++
+\Delta y_i^g.
 $$
 
 ---
 
 ## 6. Grid-to-Particle Cross Attention
 
-G2P 方向中，target 是粒子，context 是粒子局部半径 $R$ 内的 grid cell token。
+G2P 方向中，target 是粒子，context 是粒子局部半径 $R=1.5h$ 内的 grid cell token。这里的 $R$ 与 kernel function 的支撑半径一致。
 
 对粒子 $p$，邻域定义为：
 
@@ -575,6 +606,16 @@ $$
 
 ### Particle Decoder
 
+G2P 先由当前 staggered grid 速度经过 kernel 插值得到粒子 baseline：
+
+$$
+v_p^{\mathrm{PIC}}
+=
+\operatorname{KernelG2P}(u^g,\rho^g,x_p).
+$$
+
+随后令当前粒子速度先等于该 PIC baseline。Particle Encoder 使用 baseline 粒子速度和质量编码，Grid Encoder 使用输入 grid 速度和密度编码。cross attention 连接 particle baseline token 和 grid token，decoder 只输出对 baseline 的残差。
+
 Particle Decoder 的输入是粒子自身 latent 与 G2P attention 输出：
 
 $$
@@ -593,29 +634,74 @@ $$
 32\to32\to32\to2.
 $$
 
-输出为粒子两个速度分量：
+Particle Decoder 输出粒子两个速度分量的残差：
 
 $$
-\hat v_p
+\Delta v_p
 =
 \operatorname{ParticleDecoder}(\hat z_p^p)
 =
 \left(
-\hat v^x_p,
-\hat v^y_p
+\Delta v^x_p,
+\Delta v^y_p
 \right)
 \in\mathbb R^2.
 $$
 
-这是直接预测结果，不再加 PIC base，不再输出残差：
+最终粒子速度为：
 
 $$
-v_p=\hat v_p.
+v_p
+=
+v_p^{\mathrm{PIC}}
++
+\Delta v_p.
 $$
 
 ---
 
-## 7. 网络输入输出汇总
+## 7. 当前训练与评估设定
+
+主训练每个 epoch 固定使用 1 个样本，不使用 minibatch。
+
+训练时粒子相对质量随机采样：
+
+$$
+\eta_p\sim\operatorname{TruncNormal}(1.5,1/6;1,2).
+$$
+
+Particle Encoder 的质量输入为 $\eta_p$。用于 P2G 和密度统计的物理质量归一化到总质量 1：
+
+$$
+m_p=\frac{\eta_p}{\sum_q\eta_q}.
+$$
+
+eval 时所有粒子相对质量固定为 1，物理质量为均匀归一化质量。eval 使用串行路径：先 G2P 修正粒子速度并计算 $L_p$，再用修正后的粒子速度做 kernel P2G baseline，之后 P2G attention 修正 grid velocity 并计算 $L_u$。eval 的 density 使用 clean kernel density，不加噪声，density 误差只作为诊断量。
+
+训练中的一次 P2G 监督：
+
+1. 粒子速度使用解析速度；
+2. 用 kernel P2G 得到 grid velocity baseline；
+3. 用 kernel density 得到 clean grid density；
+4. grid encoder 的 density 输入为 clean density 加 Gaussian noise，噪声标准差为 0.1；
+5. attention 输出 grid 残差；
+6. grid velocity loss 相对解析 staggered grid 速度计算，grid density loss 相对 clean kernel density 计算。
+
+训练中的一次 G2P 监督：
+
+1. grid 速度使用解析 staggered grid 速度；
+2. grid density 使用 clean kernel density，不加噪声；
+3. 用 kernel G2P 得到 particle velocity baseline；
+4. attention 输出 particle velocity 残差；
+5. particle velocity loss 相对解析粒子速度计算。
+
+最终训练目标为：
+
+$$
+L=L_p+L_u+L_\rho.
+$$
+
+## 8. 网络输入输出汇总
 
 | 模块 | 输入 | 输出 | 结构 |
 |---|---:|---:|---|
@@ -625,28 +711,11 @@ $$
 | P2G Key | 18 | 2x8 | 每个 head 为 18->8 |
 | P2G Value | 18 | 2x8 | 每个 head 为 18->8 |
 | P2G Output Projection | 16 | 16 | 16->16 |
-| Grid Decoder | 32 | 3 | 32->32->32->3 |
+| Grid Decoder | 32 | 3 | 32->32->32->3，输出 kernel P2G 残差 |
 | G2P Query | 16 | 2x8 | 每个 head 为 16->8 |
 | G2P Key | 18 | 2x8 | 每个 head 为 18->8 |
 | G2P Value | 18 | 2x8 | 每个 head 为 18->8 |
 | G2P Output Projection | 16 | 16 | 16->16 |
-| Particle Decoder | 32 | 2 | 32->32->32->2 |
+| Particle Decoder | 32 | 2 | 32->32->32->2，输出 kernel G2P 残差 |
 
 ---
-
-## 8. 与旧 attn_model 的区别
-
-1. **使用 staggered grid**
-   速度采样在 face center，grid token 输入包含上下左右四个 face 的速度。
-
-2. **不使用 PIC/APIC base**
-   decoder 输出完整预测值，而不是对标准 transfer 的残差。
-
-3. **不输入 roundtrip error**
-   Particle Encoder 输入只有相对 cell center 位置、速度和质量；Grid Encoder 输入只有四个 face 速度和 cell 密度。
-
-4. **cross attention 不使用 kernel 权重**
-   邻域由半径 $R$ 决定，权重由 query/key 相似度学习得到，不乘 PIC kernel、APIC kernel 或质量测度。
-
-5. **padding 后并行计算**
-   每个方向先找最长 context，把其余 context padding 到同一长度，再用 mask 保证 padding token 的最终 attention 权重为 0。

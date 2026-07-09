@@ -22,7 +22,6 @@ DEVICE="cuda:0"
 MAX_EPOCHS=30000
 CHECKPOINT_INTERVAL=500
 LOSS_WEIGHTS=(1.0,1.0,1.0)
-MINIBATCH_SIZE=1
 
 
 def run(
@@ -31,7 +30,6 @@ def run(
     loss_weights=LOSS_WEIGHTS,
     seed=train.SEED,
     device=DEVICE,
-    minibatch_size=MINIBATCH_SIZE,
 ):
     train.ROLLOUT_STEPS=5
     train.WARMUP_EPOCHS=0
@@ -41,7 +39,6 @@ def run(
         loss_weights=loss_weights,
         seed=int(seed),
         device=device,
-        minibatch_size=int(minibatch_size),
     )
 
 

@@ -29,7 +29,7 @@ def apic_g2p_component_kernel(
     else:
         base_x=int(wp.floor(point_h[0]-0.5))
         base_y=int(wp.floor(point_h[1]))
-    search=int(wp.ceil(radius))+1
+    search=int(wp.ceil(radius))
     m00=float(0.0)
     m01=float(0.0)
     m02=float(0.0)
