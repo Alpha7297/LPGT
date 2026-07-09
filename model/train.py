@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import sys
@@ -25,34 +26,36 @@ from model.kernel import AttentionTransferModel
 
 
 DEVICE="cuda:0"
-OUTPUT_DIR=os.path.join(ROOT,"outputs","phase3")
+OUTPUT_DIR=os.path.join(ROOT,"outputs","phase2")
 CHECKPOINT_DIR=os.path.join(OUTPUT_DIR,"checkpoints")
 RESUME_CHECKPOINT=None
 TRAIN_RESOLUTIONS=(40,48,56,64,72)
-SEED=20260710
+SEED=20260707
 MAX_EPOCHS=10000
 CHECKPOINT_INTERVAL=500
 LOG_INTERVAL=10
-LR_INITIAL=1e-3
-LR_AFTER_SWITCH=1e-4
+LR_INITIAL=3.0e-4
+LR_AFTER_SWITCH=5.0e-5
 LR_SWITCH_EPOCH=5000
 WEIGHT_DECAY=1.0e-5
 ADAM_BETA1=0.9
 ADAM_BETA2=0.999
 ADAM_EPS=1.0e-8
 GRADIENT_CLIP=1.0
+LOSS_WEIGHTS=(1.0,1.0)
 UNIFORM_VELOCITY_AMPLITUDE=0.25
 FOURIER_MODE_COUNT_LOW=4
 FOURIER_MODE_COUNT_HIGH=4
 FOURIER_NORMALIZATION_GRID=128
 KERNEL_RADIUS_H=1.5
 P2G_MAX_CONTEXT=192
+G2P_MAX_CONTEXT=64
 MAX_CELL_PARTICLES=64
 TRANSFER_KERNELS=(
-    ("tent",KERNEL_RADIUS_H),
-    ("epanechnikov",KERNEL_RADIUS_H),
     ("biweight",KERNEL_RADIUS_H),
+    ("tent",KERNEL_RADIUS_H),
     ("quadratic_bspline",KERNEL_RADIUS_H),
+    ("epanechnikov",KERNEL_RADIUS_H),
 )
 KERNEL_KIND_BY_NAME={
     "tent":0,
@@ -63,17 +66,41 @@ KERNEL_KIND_BY_NAME={
 
 
 @wp.kernel
+def particle_loss_kernel(
+    pred:wp.array2d(dtype=float),
+    target:wp.array2d(dtype=float),
+    loss_terms:wp.array(dtype=float),
+    particle_count:int,
+):
+    particle=wp.tid()
+    scale=1.0/float(particle_count)
+    dx=pred[particle,0]-target[particle,0]
+    dy=pred[particle,1]-target[particle,1]
+    wp.atomic_add(loss_terms,0,scale*(dx*dx+dy*dy))
+
+
+@wp.kernel
 def grid_velocity_loss_kernel(
     pred:wp.array2d(dtype=float),
     target:wp.array2d(dtype=float),
-    loss:wp.array(dtype=float),
+    loss_terms:wp.array(dtype=float),
     grid_count:int,
 ):
     grid=wp.tid()
     scale=1.0/float(grid_count)
     du=pred[grid,0]-target[grid,0]
     dv=pred[grid,1]-target[grid,1]
-    wp.atomic_add(loss,0,scale*(du*du+dv*dv))
+    wp.atomic_add(loss_terms,1,scale*(du*du+dv*dv))
+
+
+@wp.kernel
+def total_loss_kernel(
+    loss_terms:wp.array(dtype=float),
+    total_loss:wp.array(dtype=float),
+    weight_particle:float,
+    weight_grid_velocity:float,
+):
+    total_loss[0]=weight_particle*loss_terms[0]+weight_grid_velocity*loss_terms[1]
 
 
 @wp.kernel
@@ -232,13 +259,55 @@ def clear_neighbor_indices_kernel(
 
 
 @wp.kernel
+def pic_g2p_component_transfer_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    face_values:wp.array(dtype=float),
+    particle_velocity:wp.array2d(dtype=float),
+    particle_count:int,
+    grid_len:int,
+    component:int,
+    radius:float,
+    kernel_kind:int,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        point_x=point[0]*float(grid_len)
+        point_y=point[1]*float(grid_len)
+        base_x=int(wp.floor(point_x))
+        base_y=int(wp.floor(point_y-0.5))
+        if component==1:
+            base_x=int(wp.floor(point_x-0.5))
+            base_y=int(wp.floor(point_y))
+        search=int(wp.ceil(radius))
+        numerator=float(0.0)
+        denominator=float(0.0)
+        for oy in range(-search,search+1):
+            gy=(base_y+oy)%grid_len
+            center_y=transfer_pic_face_center_y(gy,component)/float(grid_len)
+            for ox in range(-search,search+1):
+                gx=(base_x+ox)%grid_len
+                center_x=transfer_pic_face_center_x(gx,component)/float(grid_len)
+                dx=transfer_periodic_delta(center_x,point[0])*float(grid_len)
+                dy=transfer_periodic_delta(center_y,point[1])*float(grid_len)
+                weight=transfer_kernel_weight(dx,dy,radius,kernel_kind)
+                if weight>0.0:
+                    face=transfer_grid_id(gx,gy,grid_len)
+                    numerator+=weight*face_values[face]
+                    denominator+=weight
+        if denominator>1.0e-12:
+            particle_velocity[particle,component]=numerator/denominator
+        else:
+            particle_velocity[particle,component]=0.0
+
+
+@wp.kernel
 def pic_p2g_component_transfer_kernel(
     particle_pos:wp.array(dtype=wp.vec2),
     particle_velocity:wp.array2d(dtype=float),
     cell_counts:wp.array(dtype=int),
     cell_particles:wp.array2d(dtype=int),
     face_values:wp.array(dtype=float),
-    face_density:wp.array(dtype=float),
     grid_len:int,
     component:int,
     radius:float,
@@ -273,7 +342,6 @@ def pic_p2g_component_transfer_kernel(
                     if weight>0.0:
                         numerator+=weight*particle_velocity[particle,component]
                         denominator+=weight
-    face_density[face]=denominator
     if denominator>1.0e-12:
         face_values[face]=numerator/denominator
     else:
@@ -321,6 +389,40 @@ def build_p2g_face_neighbor_indices_kernel(
                         if count<max_context:
                             neighbor_indices[grid,count]=particle
                         count+=1
+
+
+@wp.kernel
+def build_g2p_neighbor_indices_kernel(
+    particle_pos:wp.array(dtype=wp.vec2),
+    neighbor_indices:wp.array2d(dtype=int),
+    particle_count:int,
+    grid_len:int,
+    max_context:int,
+    radius_h:float,
+):
+    particle=wp.tid()
+    if particle<particle_count:
+        point=particle_pos[particle]
+        h=1.0/float(grid_len)
+        base_x=int(wp.floor(point[0]*float(grid_len)))%grid_len
+        base_y=int(wp.floor(point[1]*float(grid_len)))%grid_len
+        search=int(wp.ceil(radius_h))
+        radius2=radius_h*radius_h
+        count=int(0)
+        for oy in range(-search,search+1):
+            gy=(base_y+oy)%grid_len
+            center_y=(float(gy)+0.5)*h
+            for ox in range(-search,search+1):
+                gx=(base_x+ox)%grid_len
+                center_x=(float(gx)+0.5)*h
+                dx=transfer_periodic_delta(center_x,point[0])/h
+                dy=transfer_periodic_delta(center_y,point[1])/h
+                if dx*dx+dy*dy<radius2:
+                    if count<max_context:
+                        neighbor_indices[particle,count]=transfer_grid_id(
+                            gx,gy,grid_len
+                        )
+                    count+=1
 
 
 def build_wave_mode_table():
@@ -440,20 +542,41 @@ def build_warp_transfer_state(sample,device):
     kernel_kind=KERNEL_KIND_BY_NAME[sample["kernel_name"]]
     kernel_radius=float(sample["kernel_radius"])
     particle_pos=wp.array(sample["points"],dtype=wp.vec2,device=device)
-    particle_velocity=wp.array(sample["particle_velocity_exact"],dtype=float,device=device)
+    particle_target=wp.array(sample["particle_velocity_exact"],dtype=float,device=device)
+    face_u=wp.array(sample["face_u"],dtype=float,device=device)
+    face_v=wp.array(sample["face_v"],dtype=float,device=device)
+    particle_velocity0=wp.empty(
+        (particle_count,2),dtype=float,device=device,requires_grad=False
+    )
+    wp.launch(
+        pic_g2p_component_transfer_kernel,
+        dim=particle_count,
+        inputs=[
+            particle_pos,face_u,particle_velocity0,particle_count,grid_len,0,
+            kernel_radius,int(kernel_kind),
+        ],
+        device=device,
+    )
+    wp.launch(
+        pic_g2p_component_transfer_kernel,
+        dim=particle_count,
+        inputs=[
+            particle_pos,face_v,particle_velocity0,particle_count,grid_len,1,
+            kernel_radius,int(kernel_kind),
+        ],
+        device=device,
+    )
     cell_table=TransferCellTable(device,grid_count)
     cell_table.rebuild(particle_pos,particle_count,grid_len)
     p2g_face_u=wp.empty(grid_count,dtype=float,device=device,requires_grad=False)
     p2g_face_v=wp.empty(grid_count,dtype=float,device=device,requires_grad=False)
-    p2g_density_u=wp.empty(grid_count,dtype=float,device=device,requires_grad=False)
-    p2g_density_v=wp.empty(grid_count,dtype=float,device=device,requires_grad=False)
     wp.launch(
         pic_p2g_component_transfer_kernel,
         dim=grid_count,
         inputs=[
-            particle_pos,particle_velocity,cell_table.cell_counts,
-            cell_table.cell_particles,p2g_face_u,p2g_density_u,grid_len,0,
-            kernel_radius,int(kernel_kind),MAX_CELL_PARTICLES,
+            particle_pos,particle_target,cell_table.cell_counts,
+            cell_table.cell_particles,p2g_face_u,grid_len,0,kernel_radius,
+            int(kernel_kind),MAX_CELL_PARTICLES,
         ],
         device=device,
     )
@@ -461,9 +584,9 @@ def build_warp_transfer_state(sample,device):
         pic_p2g_component_transfer_kernel,
         dim=grid_count,
         inputs=[
-            particle_pos,particle_velocity,cell_table.cell_counts,
-            cell_table.cell_particles,p2g_face_v,p2g_density_v,grid_len,1,
-            kernel_radius,int(kernel_kind),MAX_CELL_PARTICLES,
+            particle_pos,particle_target,cell_table.cell_counts,
+            cell_table.cell_particles,p2g_face_v,grid_len,1,kernel_radius,
+            int(kernel_kind),MAX_CELL_PARTICLES,
         ],
         device=device,
     )
@@ -472,6 +595,9 @@ def build_warp_transfer_state(sample,device):
     )
     p2g_y_neighbors=wp.empty(
         (grid_count,P2G_MAX_CONTEXT),dtype=int,device=device
+    )
+    g2p_neighbors=wp.empty(
+        (particle_count,G2P_MAX_CONTEXT),dtype=int,device=device
     )
     wp.launch(
         clear_neighbor_indices_kernel,
@@ -483,6 +609,12 @@ def build_warp_transfer_state(sample,device):
         clear_neighbor_indices_kernel,
         dim=grid_count*P2G_MAX_CONTEXT,
         inputs=[p2g_y_neighbors,P2G_MAX_CONTEXT],
+        device=device,
+    )
+    wp.launch(
+        clear_neighbor_indices_kernel,
+        dim=particle_count*G2P_MAX_CONTEXT,
+        inputs=[g2p_neighbors,G2P_MAX_CONTEXT],
         device=device,
     )
     wp.launch(
@@ -505,20 +637,31 @@ def build_warp_transfer_state(sample,device):
         ],
         device=device,
     )
+    wp.launch(
+        build_g2p_neighbor_indices_kernel,
+        dim=particle_count,
+        inputs=[
+            particle_pos,g2p_neighbors,particle_count,grid_len,G2P_MAX_CONTEXT,
+            kernel_radius,
+        ],
+        device=device,
+    )
     return {
         "particle_pos0":particle_pos,
-        "particle_velocity_exact":particle_velocity,
+        "particle_velocity_exact":particle_target,
+        "particle_velocity0":particle_velocity0,
+        "face_u0":face_u,
+        "face_v0":face_v,
         "p2g_face_u0":p2g_face_u,
         "p2g_face_v0":p2g_face_v,
-        "p2g_density_u0":p2g_density_u,
-        "p2g_density_v0":p2g_density_v,
         "p2g_x_neighbors":p2g_x_neighbors,
         "p2g_y_neighbors":p2g_y_neighbors,
+        "g2p_neighbors":g2p_neighbors,
         "transfer_cell_table":cell_table,
     }
 
 
-def create_oracle_p2g_sample(rng,grid_len=None,kernel_choice=None):
+def create_one_step_sample(rng,grid_len=None,kernel_choice=None):
     if grid_len is None:
         grid_len=int(rng.choice(np.asarray(TRAIN_RESOLUTIONS,dtype=np.int32)))
     point_sets=load_point_sets(grid_len)
@@ -547,11 +690,13 @@ def create_oracle_p2g_sample(rng,grid_len=None,kernel_choice=None):
         "kernel_radius":float(kernel_radius),
         "points":points,
         "particle_velocity_exact":particle_velocity_exact,
+        "face_u":face_u,
+        "face_v":face_v,
         "grid_target":grid_target,
     }
 
 
-def to_warp_oracle_p2g_sample(sample,device):
+def to_warp_one_step_sample(sample,device):
     transfer_state=build_warp_transfer_state(sample,device)
     warp_sample={
         "grid_len":int(sample["grid_len"]),
@@ -560,6 +705,7 @@ def to_warp_oracle_p2g_sample(sample,device):
         "kernel_name":sample["kernel_name"],
         "kernel_radius":float(sample["kernel_radius"]),
         "grid_target":wp.array(sample["grid_target"],dtype=float,device=device),
+        "particle_target":transfer_state["particle_velocity_exact"],
     }
     warp_sample.update(transfer_state)
     return warp_sample
@@ -571,14 +717,23 @@ def create_model(device=DEVICE,rng=None):
     return AttentionTransferModel(device,rng=rng)
 
 
-def run_oracle_p2g(model,sample):
-    return model.p2g_with_neighbors(
+def run_one_step(model,sample):
+    pred_particle=model.g2p_with_neighbors(
+        sample["particle_pos0"],
+        sample["particle_velocity0"],
+        sample["face_u0"],
+        sample["face_v0"],
+        sample["g2p_neighbors"],
+        sample["particle_count"],
+        sample["grid_count"],
+        sample["grid_len"],
+        G2P_MAX_CONTEXT,
+    )
+    pred_grid=model.p2g_with_neighbors(
         sample["particle_pos0"],
         sample["particle_velocity_exact"],
         sample["p2g_face_u0"],
         sample["p2g_face_v0"],
-        sample["p2g_density_u0"],
-        sample["p2g_density_v0"],
         sample["p2g_x_neighbors"],
         sample["p2g_y_neighbors"],
         sample["particle_count"],
@@ -586,17 +741,36 @@ def run_oracle_p2g(model,sample):
         sample["grid_len"],
         P2G_MAX_CONTEXT,
     )
+    return pred_particle,pred_grid
 
 
-def compute_grid_loss(pred_grid,sample,device):
-    loss=wp.zeros(1,dtype=float,device=device,requires_grad=True)
+def compute_one_step_loss(pred_particle,pred_grid,sample,loss_weights,device):
+    loss_terms=wp.zeros(2,dtype=float,device=device,requires_grad=True)
+    total_loss=wp.zeros(1,dtype=float,device=device,requires_grad=True)
+    wp.launch(
+        particle_loss_kernel,
+        dim=sample["particle_count"],
+        inputs=[
+            pred_particle,sample["particle_target"],loss_terms,
+            sample["particle_count"],
+        ],
+        device=device,
+    )
     wp.launch(
         grid_velocity_loss_kernel,
         dim=sample["grid_count"],
-        inputs=[pred_grid,sample["grid_target"],loss,sample["grid_count"]],
+        inputs=[pred_grid,sample["grid_target"],loss_terms,sample["grid_count"]],
         device=device,
     )
-    return loss
+    wp.launch(
+        total_loss_kernel,
+        dim=1,
+        inputs=[
+            loss_terms,total_loss,float(loss_weights[0]),float(loss_weights[1]),
+        ],
+        device=device,
+    )
+    return loss_terms,total_loss
 
 
 def create_optimizer_state(params,device):
@@ -642,7 +816,7 @@ def adamw_step(params,states,lr,step,device):
             raise ValueError(f"Unsupported parameter shape {shape}")
 
 
-def save_checkpoint(model,epoch,path=None):
+def save_checkpoint(model,epoch,loss_weights,path=None):
     os.makedirs(CHECKPOINT_DIR,exist_ok=True)
     if path is None:
         path=os.path.join(CHECKPOINT_DIR,f"model_epoch_{int(epoch):05d}.npz")
@@ -650,11 +824,11 @@ def save_checkpoint(model,epoch,path=None):
     for index,param in enumerate(model.parameters()):
         arrays[f"param_{index:03d}"]=param.numpy()
     arrays["epoch"]=np.asarray([int(epoch)],dtype=np.int64)
+    arrays["loss_weights"]=np.asarray(loss_weights,dtype=np.float32)
     arrays["train_resolutions"]=np.asarray(TRAIN_RESOLUTIONS,dtype=np.int32)
-    arrays["transfer_kernels"]=np.asarray([item[0] for item in TRANSFER_KERNELS])
-    arrays["phase"]=np.asarray(["phase3_oracle_p2g_attention"])
+    arrays["phase"]=np.asarray(["phase2_velocity_face_attention"])
     arrays["architecture"]=np.asarray(
-        [4,2,16,32,1,16,16,2],
+        [4,4,1,16,32,1,16,16,2,8,8,2,2],
         dtype=np.int32,
     )
     np.savez(path,**arrays)
@@ -679,7 +853,7 @@ def load_checkpoint(model,path):
     return int(np.asarray(data["epoch"]).reshape(-1)[0])
 
 
-def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,seed=SEED,device=DEVICE,resume_checkpoint=RESUME_CHECKPOINT):
+def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,loss_weights=LOSS_WEIGHTS,seed=SEED,device=DEVICE,resume_checkpoint=RESUME_CHECKPOINT):
     os.makedirs(CHECKPOINT_DIR,exist_ok=True)
     wp.init()
     rng=np.random.default_rng(seed)
@@ -696,32 +870,36 @@ def train(max_epochs=MAX_EPOCHS,save_interval=CHECKPOINT_INTERVAL,seed=SEED,devi
     optimizer_state=create_optimizer_state(params,device)
     start=time.perf_counter()
     for epoch in range(start_epoch+1,target_epoch+1):
-        sample_np=create_oracle_p2g_sample(rng)
-        sample=to_warp_oracle_p2g_sample(sample_np,device)
+        sample_np=create_one_step_sample(rng)
+        sample=to_warp_one_step_sample(sample_np,device)
         with wp.Tape() as tape:
-            pred_grid=run_oracle_p2g(model,sample)
-            loss=compute_grid_loss(pred_grid,sample,device)
-        tape.backward(loss=loss)
+            pred_particle,pred_grid=run_one_step(model,sample)
+            loss_terms,total_loss=compute_one_step_loss(
+                pred_particle,pred_grid,sample,loss_weights,device
+            )
+        tape.backward(loss=total_loss)
         lr=LR_INITIAL
         if epoch>LR_SWITCH_EPOCH:
             lr=LR_AFTER_SWITCH
         adamw_step(params,optimizer_state,lr,epoch,device)
-        total=float(loss.numpy()[0])
+        terms=loss_terms.numpy().astype(np.float64)
+        total=float(total_loss.numpy()[0])
         tape.zero()
         if epoch==start_epoch+1 or epoch%LOG_INTERVAL==0:
             elapsed=time.perf_counter()-start
             print(
-                f"epoch={epoch},lr={lr:.1e},Lu={total:.6e},"
+                f"epoch={epoch},lr={lr:.1e},total={total:.6e},"
+                f"Lp={float(terms[0]):.6e},Lu={float(terms[1]):.6e},"
                 f"N={sample_np['grid_len']},sample={sample_np['set_id']},"
                 f"kernel={sample_np['kernel_name']}_R{sample_np['kernel_radius']:.1f},"
                 f"elapsed={elapsed:.1f}s"
             )
         if epoch%int(save_interval)==0:
-            path=save_checkpoint(model,epoch)
+            path=save_checkpoint(model,epoch,loss_weights)
             print(f"checkpoint={path}")
     if target_epoch>=int(save_interval):
         final_path=save_checkpoint(
-            model,target_epoch,
+            model,target_epoch,loss_weights,
             os.path.join(CHECKPOINT_DIR,"model_latest.npz"),
         )
         print(f"latest_checkpoint={final_path}")

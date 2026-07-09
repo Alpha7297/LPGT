@@ -13,10 +13,12 @@ import NN
 
 
 PARTICLE_FEATURE_DIM=4
-FACE_FEATURE_DIM=2
+CELL_GRID_FEATURE_DIM=4
+FACE_FEATURE_DIM=1
 LATENT_DIM=16
 HIDDEN_DIM=32
 EDGE_DIM=LATENT_DIM+2
+PARTICLE_OUTPUT_DIM=2
 FACE_OUTPUT_DIM=1
 GRID_OUTPUT_DIM=2
 
@@ -54,9 +56,24 @@ def build_particle_features(
 
 
 @wp.kernel
+def build_cell_grid_features(
+    face_u:wp.array(dtype=float),
+    face_v:wp.array(dtype=float),
+    grid_features:wp.array2d(dtype=float),
+    grid_len:int,
+):
+    grid=wp.tid()
+    x=grid%grid_len
+    y=grid//grid_len
+    grid_features[grid,0]=face_u[grid_id(x,y,grid_len)]
+    grid_features[grid,1]=face_u[grid_id(x+1,y,grid_len)]
+    grid_features[grid,2]=face_v[grid_id(x,y,grid_len)]
+    grid_features[grid,3]=face_v[grid_id(x,y+1,grid_len)]
+
+
+@wp.kernel
 def build_face_features(
     face_values:wp.array(dtype=float),
-    face_density:wp.array(dtype=float),
     face_features:wp.array2d(dtype=float),
     grid_len:int,
     component:int,
@@ -68,7 +85,6 @@ def build_face_features(
     if component==1:
         face=grid_id(x,y+1,grid_len)
     face_features[grid,0]=face_values[face]
-    face_features[grid,1]=face_density[face]
 
 
 @wp.kernel
@@ -106,6 +122,50 @@ def build_p2g_face_edges_from_indices(
         mask[grid,slot]=0
         for k in range(latent_dim+2):
             edge_features[edge,k]=0.0
+
+
+@wp.kernel
+def build_g2p_edges_from_indices(
+    particle_pos:wp.array(dtype=wp.vec2),
+    grid_latent:wp.array2d(dtype=float),
+    neighbor_indices:wp.array2d(dtype=int),
+    edge_features:wp.array2d(dtype=float),
+    mask:wp.array2d(dtype=int),
+    grid_len:int,
+    max_context:int,
+    latent_dim:int,
+):
+    tid=wp.tid()
+    particle=tid//max_context
+    slot=tid-particle*max_context
+    grid=neighbor_indices[particle,slot]
+    edge=particle*max_context+slot
+    if grid>=0:
+        x=grid%grid_len
+        y=grid//grid_len
+        h=1.0/float(grid_len)
+        center_x=(float(x)+0.5)*h
+        center_y=(float(y)+0.5)*h
+        mask[particle,slot]=1
+        for k in range(latent_dim):
+            edge_features[edge,k]=grid_latent[grid,k]
+        edge_features[edge,latent_dim]=periodic_delta(center_x,particle_pos[particle][0])/h
+        edge_features[edge,latent_dim+1]=periodic_delta(center_y,particle_pos[particle][1])/h
+    else:
+        mask[particle,slot]=0
+        for k in range(latent_dim+2):
+            edge_features[edge,k]=0.0
+
+
+@wp.kernel
+def add_particle_residual(
+    residual:wp.array2d(dtype=float),
+    base_velocity:wp.array2d(dtype=float),
+    output:wp.array2d(dtype=float),
+):
+    particle=wp.tid()
+    output[particle,0]=base_velocity[particle,0]+residual[particle,0]
+    output[particle,1]=base_velocity[particle,1]+residual[particle,1]
 
 
 @wp.kernel
@@ -150,6 +210,12 @@ class AttentionTransferModel:
             rng=rng,
             residual_hidden=True,
         )
+        self.cell_grid_encoder=NN.MLP(
+            (CELL_GRID_FEATURE_DIM,self.hidden_dim,self.hidden_dim,self.latent_dim),
+            self.device,
+            rng=rng,
+            residual_hidden=True,
+        )
         self.x_face_encoder=NN.MLP(
             (FACE_FEATURE_DIM,self.hidden_dim,self.latent_dim),
             self.device,
@@ -170,6 +236,10 @@ class AttentionTransferModel:
             self.latent_dim,self.edge_dim,1,16,16,self.latent_dim,
             self.device,rng=rng,
         )
+        self.g2p_attention=NN.CrossAttention(
+            self.latent_dim,self.edge_dim,2,8,8,self.latent_dim,
+            self.device,rng=rng,
+        )
         self.x_face_decoder=NN.MLP(
             (2*self.latent_dim,self.hidden_dim,self.hidden_dim,FACE_OUTPUT_DIM),
             self.device,
@@ -180,14 +250,19 @@ class AttentionTransferModel:
             self.device,
             rng=rng,
         )
+        self.particle_decoder=NN.MLP(
+            (2*self.latent_dim,self.hidden_dim,self.hidden_dim,PARTICLE_OUTPUT_DIM),
+            self.device,
+            rng=rng,
+        )
 
     def parameters(self):
         params=[]
         modules=(
-            self.particle_encoder,
+            self.particle_encoder,self.cell_grid_encoder,
             self.x_face_encoder,self.y_face_encoder,
-            self.p2g_x_attention,self.p2g_y_attention,
-            self.x_face_decoder,self.y_face_decoder,
+            self.p2g_x_attention,self.p2g_y_attention,self.g2p_attention,
+            self.x_face_decoder,self.y_face_decoder,self.particle_decoder,
         )
         for module in modules:
             params.extend(module.parameters())
@@ -208,7 +283,22 @@ class AttentionTransferModel:
         )
         return self.particle_encoder.forward(features,particle_count)
 
-    def encode_faces(self,face_values,face_density,grid_count,grid_len,component):
+    def encode_cell_grid(self,face_u,face_v,grid_count,grid_len):
+        features=wp.empty(
+            (int(grid_count),CELL_GRID_FEATURE_DIM),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        wp.launch(
+            build_cell_grid_features,
+            dim=int(grid_count),
+            inputs=[face_u,face_v,features,int(grid_len)],
+            device=self.device,
+        )
+        return self.cell_grid_encoder.forward(features,grid_count)
+
+    def encode_faces(self,face_values,grid_count,grid_len,component):
         features=wp.empty(
             (int(grid_count),FACE_FEATURE_DIM),
             dtype=float,
@@ -218,7 +308,7 @@ class AttentionTransferModel:
         wp.launch(
             build_face_features,
             dim=int(grid_count),
-            inputs=[face_values,face_density,features,int(grid_len),int(component)],
+            inputs=[face_values,features,int(grid_len),int(component)],
             device=self.device,
         )
         if int(component)==0:
@@ -243,6 +333,40 @@ class AttentionTransferModel:
             device=self.device,
         )
         return edge_features,mask
+
+    def build_g2p_edges(self,particle_pos,grid_latent,neighbor_indices,particle_count,grid_len,max_context):
+        edge_features=wp.empty(
+            (int(particle_count)*int(max_context),self.edge_dim),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        mask=wp.empty((int(particle_count),int(max_context)),dtype=int,device=self.device)
+        wp.launch(
+            build_g2p_edges_from_indices,
+            dim=int(particle_count)*int(max_context),
+            inputs=[
+                particle_pos,grid_latent,neighbor_indices,edge_features,mask,
+                int(grid_len),int(max_context),self.latent_dim,
+            ],
+            device=self.device,
+        )
+        return edge_features,mask
+
+    def add_particle_residual(self,residual,base_velocity,particle_count):
+        output=wp.empty(
+            (int(particle_count),PARTICLE_OUTPUT_DIM),
+            dtype=float,
+            device=self.device,
+            requires_grad=True,
+        )
+        wp.launch(
+            add_particle_residual,
+            dim=int(particle_count),
+            inputs=[residual,base_velocity,output],
+            device=self.device,
+        )
+        return output
 
     def add_face_residual(self,residual,face_values,grid_count,grid_len,component):
         output=wp.empty(
@@ -274,14 +398,41 @@ class AttentionTransferModel:
         )
         return output
 
+    def g2p_with_neighbors(
+        self,
+        particle_pos,
+        particle_velocity_baseline,
+        face_u,
+        face_v,
+        g2p_neighbors,
+        particle_count,
+        grid_count,
+        grid_len,
+        max_context,
+    ):
+        particle_latent=self.encode_particles(
+            particle_pos,particle_velocity_baseline,particle_count,grid_len
+        )
+        grid_latent=self.encode_cell_grid(face_u,face_v,grid_count,grid_len)
+        edge_features,mask=self.build_g2p_edges(
+            particle_pos,grid_latent,g2p_neighbors,particle_count,grid_len,max_context
+        )
+        attended=self.g2p_attention.forward(
+            particle_latent,edge_features,mask,particle_count,max_context
+        )
+        decoder_input=NN.concat2(
+            particle_latent,attended,particle_count,
+            self.latent_dim,self.latent_dim,self.device,
+        )
+        residual=self.particle_decoder.forward(decoder_input,particle_count)
+        return self.add_particle_residual(residual,particle_velocity_baseline,particle_count)
+
     def p2g_with_neighbors(
         self,
         particle_pos,
         particle_velocity,
         face_u_baseline,
         face_v_baseline,
-        face_u_density,
-        face_v_density,
         p2g_x_neighbors,
         p2g_y_neighbors,
         particle_count,
@@ -292,8 +443,8 @@ class AttentionTransferModel:
         particle_latent=self.encode_particles(
             particle_pos,particle_velocity,particle_count,grid_len
         )
-        x_latent=self.encode_faces(face_u_baseline,face_u_density,grid_count,grid_len,0)
-        y_latent=self.encode_faces(face_v_baseline,face_v_density,grid_count,grid_len,1)
+        x_latent=self.encode_faces(face_u_baseline,grid_count,grid_len,0)
+        y_latent=self.encode_faces(face_v_baseline,grid_count,grid_len,1)
 
         x_edges,x_mask=self.build_p2g_edges(
             particle_pos,particle_latent,p2g_x_neighbors,
