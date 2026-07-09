@@ -2,7 +2,9 @@
 
 ## 1. 总体设定
 
-本模型使用 kernel transfer 给出局部低阶 baseline，再用 attention 学习残差修正。P2G 和 G2P 都使用同一个固定支撑半径：
+本模型使用 kernel transfer 给出局部低阶 velocity baseline，再用 attention 学习 velocity residual。当前版本只建模速度传递，网络输入、网络输出和训练目标都不包含密度通道或粒子质量通道。
+
+P2G 和 G2P 都使用同一个固定支撑半径：
 
 $$
 R=1.5h.
@@ -21,8 +23,7 @@ $$
 二维 staggered grid 中，每个 cell 记为 $i=(a,b)$，cell center 为 $c_i$，网格间距为 $h$。速度采样在每条边的中心：
 
 * 左右两条竖直边保存 $x$ 方向速度；
-* 上下两条水平边保存 $y$ 方向速度；
-* 密度保存在 cell 上。
+* 上下两条水平边保存 $y$ 方向速度。
 
 对 cell $i$，四个 face 速度记为：
 
@@ -33,27 +34,30 @@ u^y_{i,D},
 u^y_{i,U}.
 $$
 
-为了让 grid decoder 只输出 3 个量，同时避免同一条 face 被两个 cell 重复预测，本文约定每个 cell 只输出自己拥有的右侧 $x$-face 速度、上侧 $y$-face 速度和 cell 密度：
+为了避免同一条 face 被两个 cell 重复预测，本文仍约定每个 cell 拥有自己的右侧 $x$-face 和上侧 $y$-face：
 
 $$
-y_i^g=
-\left(
-u^x_{i,R},
-u^y_{i,U},
-\rho_i
-\right)
-\in\mathbb R^3.
+c_i^x=c_i+\left(\frac h2,0\right),
+\quad
+c_i^y=c_i+\left(0,\frac h2\right).
 $$
 
-粒子 $p$ 的位置、速度和质量分别为：
+对应的两个 P2G 目标为：
+
+$$
+y_i^x=u^x_{i,R}\in\mathbb R,
+\quad
+y_i^y=u^y_{i,U}\in\mathbb R.
+$$
+
+粒子 $p$ 的状态只包含位置和速度：
 
 $$
 x_p,\quad
-v_p=(v^x_p,v^y_p),\quad
-m_p.
+v_p=(v^x_p,v^y_p).
 $$
 
-所有速度、质量和密度默认使用训练集统一尺度做无量纲化。下面公式只写维度和结构，不把归一化常数展开。
+所有速度默认使用训练集统一尺度做无量纲化。下面公式只写维度和结构，不把归一化常数展开。
 
 ---
 
@@ -66,16 +70,15 @@ f_p=
 \left[
 \frac{x_p-c(p)}{h},
 v^x_p,
-v^y_p,
-m_p
+v^y_p
 \right]
-\in\mathbb R^5.
+\in\mathbb R^4.
 $$
 
 维度分解为：
 
 $$
-2+2+1=5.
+2+2=4.
 $$
 
 Particle Encoder 输出 16 维粒子 latent：
@@ -89,7 +92,7 @@ $$
 MLP 结构为：
 
 $$
-5\to32\to32\to16.
+4\to32\to32\to16.
 $$
 
 中间层使用近似 GELU 激活，并在两个 32 维 hidden 层之间使用残差连接：
@@ -119,7 +122,7 @@ $$
 其中：
 
 $$
-W^p_0:\mathbb R^5\to\mathbb R^{32},
+W^p_0:\mathbb R^4\to\mathbb R^{32},
 \quad
 W^p_1:\mathbb R^{32}\to\mathbb R^{32},
 \quad
@@ -128,104 +131,127 @@ $$
 
 ---
 
-## 3. Grid Encoder
+## 3. Grid and Face Encoders
 
-Grid token 以 cell 为单位。每个 cell 的输入包括上下左右四个 face 的标量速度和该 cell 的密度：
+G2P 仍使用 cell-centered grid token。每个 cell 的输入包括上下左右四个 face 的标量速度：
 
 $$
-f_i=
+f_i^g=
 \left[
 u^x_{i,L},
 u^x_{i,R},
 u^y_{i,D},
-u^y_{i,U},
-\rho_i
+u^y_{i,U}
 \right]
-\in\mathbb R^5.
+\in\mathbb R^4.
 $$
 
-维度分解为：
+Cell Grid Encoder 输出 16 维 grid latent：
 
 $$
-4+1=5.
-$$
-
-Grid Encoder 输出 16 维 grid latent：
-
-$$
-z_i=
-\operatorname{GridEncoder}(f_i)
+z_i^g=
+\operatorname{CellGridEncoder}(f_i^g)
 \in\mathbb R^{16}.
 $$
 
-MLP 结构与 Particle Encoder 统一：
+MLP 结构为：
 
 $$
-5\to32\to32\to16.
+4\to32\to32\to16.
 $$
 
-中间层同样使用近似 GELU 激活和 32 维 hidden residual：
+P2G 不再使用 cell token 同时预测两个 face，而是拆成两个 face target branch。
+
+### X-face Encoder
+
+$x$-face branch 的 target 是 cell $i$ 拥有的右侧 $x$-face，target center 为 $c_i^x$。输入只使用该 face 的 kernel velocity baseline：
 
 $$
-h^g_0=
-\operatorname{GELU}
-\left(
-W^g_0 f_i+b^g_0
-\right),
+f_i^x=
+\left[
+u^{x,K}_{i,R}
+\right]
+\in\mathbb R^1.
 $$
 
-$$
-h^g_1=
-h^g_0+
-\operatorname{GELU}
-\left(
-W^g_1 h^g_0+b^g_1
-\right),
-$$
+XFace Encoder 输出：
 
 $$
-z_i=
-W^g_2 h^g_1+b^g_2.
+z_i^x=
+\operatorname{XFaceEncoder}(f_i^x)
+\in\mathbb R^{16}.
 $$
 
-其中：
+MLP 结构为：
 
 $$
-W^g_0:\mathbb R^5\to\mathbb R^{32},
-\quad
-W^g_1:\mathbb R^{32}\to\mathbb R^{32},
-\quad
-W^g_2:\mathbb R^{32}\to\mathbb R^{16}.
+1\to32\to16.
 $$
+
+### Y-face Encoder
+
+$y$-face branch 的 target 是 cell $i$ 拥有的上侧 $y$-face，target center 为 $c_i^y$。输入只使用该 face 的 kernel velocity baseline：
+
+$$
+f_i^y=
+\left[
+u^{y,K}_{i,U}
+\right]
+\in\mathbb R^1.
+$$
+
+YFace Encoder 输出：
+
+$$
+z_i^y=
+\operatorname{YFaceEncoder}(f_i^y)
+\in\mathbb R^{16}.
+$$
+
+MLP 结构为：
+
+$$
+1\to32\to16.
+$$
+
+XFace Encoder 和 YFace Encoder 第一版不共享参数，也不使用 hidden residual。这样可以单独诊断两个 MAC 分量的误差。
 
 ---
 
 ## 4. Cross Attention 公共结构
 
-两个方向都使用局部 multi-head cross attention：
+P2G face branch 使用 single-head cross attention。每个 face branch 的 attention 输出保持 16 维：
 
 $$
-H=2,
+H_{\mathrm{P2G}}=1,
 \quad
-d_k=8.
+d_k^{\mathrm{P2G}}=16.
 $$
 
-这里 $H$ 是 head 数，$d_k$ 是每个 head 的 key/query 维度。取 $d_k=8$ 的原因是 encoder latent 为 16 维，两个 head 拼接后仍为 16 维，不需要扩大 attention 输出宽度。
-
-每个 head 独立计算：
+G2P branch 保持 two-head cross attention：
 
 $$
-s_{ab}^{(h)}
+H_{\mathrm{G2P}}=2,
+\quad
+d_k^{\mathrm{G2P}}=8.
+$$
+
+这里 $H$ 是 head 数，$d_k$ 是 key/query 维度。P2G 每个 face branch 只预测一个标量 residual，因此不使用多 head 拆分；G2P 仍用两个 head 拼接成 16 维 attention 输出。
+
+每个 attention 单元计算：
+
+$$
+s_{ab}
 =
 \frac{
-\left(q_a^{(h)}\right)^{\mathsf T}
-k_{ab}^{(h)}
+\left(q_a\right)^{\mathsf T}
+k_{ab}
 }{
 \sqrt{d_k}
 }.
 $$
 
-本模型的 cross attention 不使用 kernel 权重，也不使用质量测度加权 softmax。kernel 只用于构造 baseline transfer 和密度输入；attention 权重只由 query/key 相似度和 mask 决定。
+本模型的 cross attention 不使用 kernel 权重。kernel 只用于构造 velocity baseline；attention 权重只由 query/key 相似度和 mask 决定。
 
 对每个 batch，先统计当前方向所有 target token 的最长邻域长度：
 
@@ -236,27 +262,27 @@ L_{\max}
 |\mathcal N(t)|.
 $$
 
-所有较短邻域都 padding 到 $L_{\max}$。同时构造 mask：
+所有较短邻域都 padding 到 $L_{\max}$。padding slot 不参与 softmax。实现时直接在 score 上加 additive mask：
 
 $$
-M_{t\ell}
+\bar s_{t\ell}
 =
 \begin{cases}
-1,&\ell\text{ 是有效邻居},\\
-0,&\ell\text{ 是 padding}.
+s_{t\ell},&\ell\text{ 是有效邻居},\\
+-\infty,&\ell\text{ 是 padding}.
 \end{cases}
 $$
 
-mask 后 padding slot 的最终 attention 权重为 0。实现 softmax 时不能只把 padding 的 logit 设成 0，因为这样 padding 仍会参与归一化；应在 softmax 前把 padding logit 排除，或在 softmax 后乘 mask 并重新归一化。数学上写为：
+attention 权重是 masked score 上的普通 softmax：
 
 $$
-\alpha_{t\ell}^{(h)}
+\alpha_{t\ell}
 =
 \frac{
-M_{t\ell}\exp(s_{t\ell}^{(h)})
+\exp(\bar s_{t\ell})
 }{
 \sum_r
-M_{tr}\exp(s_{tr}^{(h)})
+\exp(\bar s_{tr})
 }.
 $$
 
@@ -266,207 +292,356 @@ $$
 
 ## 5. Particle-to-Grid Cross Attention
 
-P2G 方向中，target 是 grid cell，context 是该 cell 局部半径 $R=1.5h$ 内的粒子。这里的 $R$ 与 kernel function 的支撑半径一致。
+P2G 方向中，target 不再是 cell，而是两个 MAC face branch：
 
-对 cell $i$，邻域定义为：
+```text
+x-face branch: target/query 在 x-face center，输出一个 x-face velocity residual
+y-face branch: target/query 在 y-face center，输出一个 y-face velocity residual
+```
+
+两个 branch 的结构相同，但参数独立。
+
+### 5.1 X-face Branch
+
+对 cell $i$ 拥有的右侧 $x$-face，邻域定义为：
 
 $$
-\mathcal N_p(i)
+\mathcal N_p^x(i)
 =
 \left\{
 p\mid
-\|x_p-c_i\|<R
+\|x_p-c_i^x\|<R
 \right\}.
 $$
 
-每个邻居粒子相对当前 cell center 的位置为：
+每个邻居粒子相对当前 $x$-face center 的位置为：
 
 $$
-r_{ip}
+r^x_{ip}
 =
-\frac{x_p-c_i}{h}
+\frac{x_p-c_i^x}{h}
 \in\mathbb R^2.
 $$
 
-### Query 网络
-
-Grid latent 作为 query 输入：
+XFace latent 作为 query 输入：
 
 $$
-z_i\in\mathbb R^{16}.
+z_i^x\in\mathbb R^{16}.
 $$
 
-第 $h$ 个 head 的 query projection 为：
+single-head query projection 为：
 
 $$
-q_i^{(h)}
+q_i^x
 =
-W_{Q,g}^{(h)}z_i+b_{Q,g}^{(h)}
-\in\mathbb R^8.
+W_{Q,x}z_i^x+b_{Q,x}
+\in\mathbb R^{16}.
 $$
-
-输入输出维度为：
-
-$$
-16\to8.
-$$
-
-### Key/Value 网络
 
 Particle latent 与相对位置拼接：
 
 $$
-a_{ip}
+a^x_{ip}
 =
 \left[
 z_p,
-r_{ip}
+r^x_{ip}
 \right]
 \in\mathbb R^{18}.
 $$
 
-第 $h$ 个 head 的 key/value projection 为：
+single-head key/value projection 为：
 
 $$
-k_{ip}^{(h)}
+k_{ip}^x
 =
-W_{K,p}^{(h)}a_{ip}+b_{K,p}^{(h)}
-\in\mathbb R^8,
+W_{K,x}a^x_{ip}+b_{K,x}
+\in\mathbb R^{16},
 $$
 
 $$
-v_{ip}^{(h)}
+v_{ip}^x
 =
-W_{V,p}^{(h)}a_{ip}+b_{V,p}^{(h)}
-\in\mathbb R^8.
-$$
-
-输入输出维度均为：
-
-$$
-18\to8.
-$$
-
-### Attention 聚合
-
-对每个 head：
-
-$$
-s_{ip}^{(h)}
-=
-\frac{
-\left(q_i^{(h)}\right)^{\mathsf T}
-k_{ip}^{(h)}
-}{
-\sqrt8
-},
-$$
-
-$$
-\alpha_{ip}^{(h)}
-=
-\frac{
-M_{ip}\exp(s_{ip}^{(h)})
-}{
-\sum_{q\in\mathcal N_p(i)}
-M_{iq}\exp(s_{iq}^{(h)})
-},
-$$
-
-$$
-o_i^{(h)}
-=
-\sum_{p\in\mathcal N_p(i)}
-\alpha_{ip}^{(h)}v_{ip}^{(h)}
-\in\mathbb R^8.
-$$
-
-两个 head 拼接后得到 16 维 attention 输出：
-
-$$
-o_i^{p\to g}
-=
-\left[
-o_i^{(1)},
-o_i^{(2)}
-\right]
+W_{V,x}a^x_{ip}+b_{V,x}
 \in\mathbb R^{16}.
 $$
 
-可选的 output projection 保持维度不变：
+attention score 和归一化权重为：
 
 $$
-\tilde o_i^{p\to g}
+s_{ip}^x
 =
-W_{O,g}o_i^{p\to g}+b_{O,g}
+\frac{
+\left(q_i^x\right)^{\mathsf T}
+k_{ip}^x
+}{
+\sqrt{16}
+},
+$$
+
+$$
+\bar s_{ip}^x
+=
+\begin{cases}
+s_{ip}^x,&p\in\mathcal N_p^x(i),\\
+-\infty,&p\text{ 是 padding}.
+\end{cases}
+$$
+
+$$
+\alpha_{ip}^x
+=
+\frac{
+\exp(\bar s_{ip}^x)
+}{
+\sum_q
+\exp(\bar s_{iq}^x)
+},
+$$
+
+$$
+o_i^{p\to x}
+=
+\sum_{p\in\mathcal N_p^x(i)}
+\alpha_{ip}^x v_{ip}^x
+\in\mathbb R^{16}.
+$$
+
+output projection 保持维度不变：
+
+$$
+\tilde o_i^{p\to x}
+=
+W_{O,x}o_i^{p\to x}+b_{O,x}
 \in\mathbb R^{16},
 \quad
 16\to16.
 $$
 
-### Grid Decoder
-
-P2G 先由粒子速度和质量经过当前 kernel 得到 grid baseline：
+XFace Decoder 的输入是 face latent 与 attention 输出：
 
 $$
-y^{g,\mathrm{PIC}}_i
-=\left(
-u^{x,\mathrm{PIC}}_{i,R},
-u^{y,\mathrm{PIC}}_{i,U},
-\rho^{\mathrm{PIC}}_i
-\right).
-$$
-
-随后令当前 grid 速度和密度先等于该 PIC baseline。Grid Encoder 使用 baseline 的四个 face 速度和密度编码，Particle Encoder 使用输入粒子速度和质量编码。cross attention 连接 grid baseline token 和 particle token，decoder 只输出对 baseline 的残差。
-
-Grid Decoder 的输入是 grid 自身 latent 与 P2G attention 输出：
-
-$$
-\hat z_i^g
+\hat z_i^x
 =
 \left[
-z_i,
-\tilde o_i^{p\to g}
+z_i^x,
+\tilde o_i^{p\to x}
 \right]
 \in\mathbb R^{32}.
 $$
 
-Grid Decoder 是 FFN：
+XFace Decoder 是 FFN：
 
 $$
-32\to32\to32\to3.
+32\to32\to32\to1.
 $$
 
-Grid Decoder 输出该 cell 拥有的两个 staggered face 速度和 cell 密度的残差：
+XFace Decoder 输出一个标量 residual：
 
 $$
-\Delta y_i^g
+\Delta u^x_{i,R}
 =
-\operatorname{GridDecoder}(\hat z_i^g)
+\operatorname{XFaceDecoder}(\hat z_i^x)
+\in\mathbb R.
+$$
+
+最终 $x$-face 输出为：
+
+$$
+u^x_{i,R}
+=
+u^{x,K}_{i,R}
++
+\Delta u^x_{i,R}.
+$$
+
+### 5.2 Y-face Branch
+
+对 cell $i$ 拥有的上侧 $y$-face，邻域定义为：
+
+$$
+\mathcal N_p^y(i)
+=
+\left\{
+p\mid
+\|x_p-c_i^y\|<R
+\right\}.
+$$
+
+每个邻居粒子相对当前 $y$-face center 的位置为：
+
+$$
+r^y_{ip}
+=
+\frac{x_p-c_i^y}{h}
+\in\mathbb R^2.
+$$
+
+YFace latent 作为 query 输入：
+
+$$
+z_i^y\in\mathbb R^{16}.
+$$
+
+single-head query projection 为：
+
+$$
+q_i^y
+=
+W_{Q,y}z_i^y+b_{Q,y}
+\in\mathbb R^{16}.
+$$
+
+Particle latent 与相对位置拼接：
+
+$$
+a^y_{ip}
+=
+\left[
+z_p,
+r^y_{ip}
+\right]
+\in\mathbb R^{18}.
+$$
+
+single-head key/value projection 为：
+
+$$
+k_{ip}^y
+=
+W_{K,y}a^y_{ip}+b_{K,y}
+\in\mathbb R^{16},
+$$
+
+$$
+v_{ip}^y
+=
+W_{V,y}a^y_{ip}+b_{V,y}
+\in\mathbb R^{16}.
+$$
+
+attention score 和归一化权重为：
+
+$$
+s_{ip}^y
+=
+\frac{
+\left(q_i^y\right)^{\mathsf T}
+k_{ip}^y
+}{
+\sqrt{16}
+},
+$$
+
+$$
+\bar s_{ip}^y
+=
+\begin{cases}
+s_{ip}^y,&p\in\mathcal N_p^y(i),\\
+-\infty,&p\text{ 是 padding}.
+\end{cases}
+$$
+
+$$
+\alpha_{ip}^y
+=
+\frac{
+\exp(\bar s_{ip}^y)
+}{
+\sum_q
+\exp(\bar s_{iq}^y)
+},
+$$
+
+$$
+o_i^{p\to y}
+=
+\sum_{p\in\mathcal N_p^y(i)}
+\alpha_{ip}^y v_{ip}^y
+\in\mathbb R^{16}.
+$$
+
+output projection 保持维度不变：
+
+$$
+\tilde o_i^{p\to y}
+=
+W_{O,y}o_i^{p\to y}+b_{O,y}
+\in\mathbb R^{16},
+\quad
+16\to16.
+$$
+
+YFace Decoder 的输入是 face latent 与 attention 输出：
+
+$$
+\hat z_i^y
+=
+\left[
+z_i^y,
+\tilde o_i^{p\to y}
+\right]
+\in\mathbb R^{32}.
+$$
+
+YFace Decoder 是 FFN：
+
+$$
+32\to32\to32\to1.
+$$
+
+YFace Decoder 输出一个标量 residual：
+
+$$
+\Delta u^y_{i,U}
+=
+\operatorname{YFaceDecoder}(\hat z_i^y)
+\in\mathbb R.
+$$
+
+最终 $y$-face 输出为：
+
+$$
+u^y_{i,U}
+=
+u^{y,K}_{i,U}
++
+\Delta u^y_{i,U}.
+$$
+
+### 5.3 P2G 输出打包
+
+两个 branch 输出后，按 MAC grid 拥有关系打包回 staggered grid：
+
+$$
+y_i^{p\to g}
 =
 \left(
-\Delta u^x_{i,R},
-\Delta u^y_{i,U},
-\Delta\rho_i
+u^x_{i,R},
+u^y_{i,U}
 \right)
-\in\mathbb R^3.
+\in\mathbb R^2.
 $$
 
-最终 grid 输出为：
+P2G loss 只对 staggered face velocity 计算：
 
 $$
-y_i^g
+L_u
 =
-y^{g,\mathrm{PIC}}_i
+\frac1{N_g}
+\sum_i
+\left[
+\left(u^x_{i,R}-u^{x,*}_{i,R}\right)^2
 +
-\Delta y_i^g.
+\left(u^y_{i,U}-u^{y,*}_{i,U}\right)^2
+\right].
 $$
 
 ---
 
 ## 6. Grid-to-Particle Cross Attention
 
-G2P 方向中，target 是粒子，context 是粒子局部半径 $R=1.5h$ 内的 grid cell token。这里的 $R$ 与 kernel function 的支撑半径一致。
+G2P 方向中，target 是粒子，context 是粒子局部半径 $R=1.5h$ 内的 grid cell token。这里的 grid cell token 仍使用 cell center。
 
 对粒子 $p$，邻域定义为：
 
@@ -488,8 +663,6 @@ r_{pi}
 \in\mathbb R^2.
 $$
 
-### Query 网络
-
 Particle latent 作为 query 输入：
 
 $$
@@ -505,21 +678,13 @@ W_{Q,p}^{(h)}z_p+b_{Q,p}^{(h)}
 \in\mathbb R^8.
 $$
 
-输入输出维度为：
-
-$$
-16\to8.
-$$
-
-### Key/Value 网络
-
 Grid latent 与相对位置拼接：
 
 $$
 a_{pi}
 =
 \left[
-z_i,
+z_i^g,
 r_{pi}
 \right]
 \in\mathbb R^{18}.
@@ -541,14 +706,6 @@ W_{V,g}^{(h)}a_{pi}+b_{V,g}^{(h)}
 \in\mathbb R^8.
 $$
 
-输入输出维度均为：
-
-$$
-18\to8.
-$$
-
-### Attention 聚合
-
 对每个 head：
 
 $$
@@ -563,13 +720,22 @@ k_{pi}^{(h)}
 $$
 
 $$
+\bar s_{pi}^{(h)}
+=
+\begin{cases}
+s_{pi}^{(h)},&i\in\mathcal N_g(p),\\
+-\infty,&i\text{ 是 padding}.
+\end{cases}
+$$
+
+$$
 \alpha_{pi}^{(h)}
 =
 \frac{
-M_{pi}\exp(s_{pi}^{(h)})
+\exp(\bar s_{pi}^{(h)})
 }{
-\sum_{j\in\mathcal N_g(p)}
-M_{pj}\exp(s_{pj}^{(h)})
+\sum_j
+\exp(\bar s_{pj}^{(h)})
 },
 $$
 
@@ -593,7 +759,7 @@ o_p^{(2)}
 \in\mathbb R^{16}.
 $$
 
-可选的 output projection 保持维度不变：
+output projection 保持维度不变：
 
 $$
 \tilde o_p^{g\to p}
@@ -604,17 +770,15 @@ W_{O,p}o_p^{g\to p}+b_{O,p}
 16\to16.
 $$
 
-### Particle Decoder
-
-G2P 先由当前 staggered grid 速度经过 kernel 插值得到粒子 baseline：
+G2P 先由当前 staggered grid 速度经过 kernel 插值得到粒子 velocity baseline：
 
 $$
-v_p^{\mathrm{PIC}}
+v_p^K
 =
-\operatorname{KernelG2P}(u^g,\rho^g,x_p).
+\operatorname{KernelG2P}(u^g,x_p).
 $$
 
-随后令当前粒子速度先等于该 PIC baseline。Particle Encoder 使用 baseline 粒子速度和质量编码，Grid Encoder 使用输入 grid 速度和密度编码。cross attention 连接 particle baseline token 和 grid token，decoder 只输出对 baseline 的残差。
+随后令当前粒子速度先等于该 baseline。Particle Encoder 使用 baseline 粒子速度编码，Cell Grid Encoder 使用输入 grid 速度编码。cross attention 连接 particle baseline token 和 grid token，decoder 只输出对 baseline 的 residual。
 
 Particle Decoder 的输入是粒子自身 latent 与 G2P attention 输出：
 
@@ -634,7 +798,7 @@ $$
 32\to32\to32\to2.
 $$
 
-Particle Decoder 输出粒子两个速度分量的残差：
+Particle Decoder 输出粒子两个速度分量的 residual：
 
 $$
 \Delta v_p
@@ -653,69 +817,84 @@ $$
 $$
 v_p
 =
-v_p^{\mathrm{PIC}}
+v_p^K
 +
 \Delta v_p.
+$$
+
+G2P loss 为：
+
+$$
+L_p
+=
+\frac1{N_p}
+\sum_p
+\left\|
+v_p-v_p^*
+\right\|_2^2.
 $$
 
 ---
 
 ## 7. 当前训练与评估设定
 
-主训练每个 epoch 固定使用 1 个样本，不使用 minibatch。
-
-训练时粒子相对质量随机采样：
-
-$$
-\eta_p\sim\operatorname{TruncNormal}(1.5,1/6;1,2).
-$$
-
-Particle Encoder 的质量输入为 $\eta_p$。用于 P2G 和密度统计的物理质量归一化到总质量 1：
-
-$$
-m_p=\frac{\eta_p}{\sum_q\eta_q}.
-$$
-
-eval 时所有粒子相对质量固定为 1，物理质量为均匀归一化质量。eval 使用串行路径：先 G2P 修正粒子速度并计算 $L_p$，再用修正后的粒子速度做 kernel P2G baseline，之后 P2G attention 修正 grid velocity 并计算 $L_u$。eval 的 density 使用 clean kernel density，不加噪声，density 误差只作为诊断量。
+主训练每个 epoch 固定使用 1 个样本，不使用 minibatch。训练样本只构造速度监督，不构造额外标量监督。
 
 训练中的一次 P2G 监督：
 
 1. 粒子速度使用解析速度；
-2. 用 kernel P2G 得到 grid velocity baseline；
-3. 用 kernel density 得到 clean grid density；
-4. grid encoder 的 density 输入为 clean density 加 Gaussian noise，噪声标准差为 0.1；
-5. attention 输出 grid 残差；
-6. grid velocity loss 相对解析 staggered grid 速度计算，grid density loss 相对 clean kernel density 计算。
+2. 用 kernel P2G 得到两个 staggered face velocity baseline；
+3. x-face branch 使用 x-face center 构造邻域和相对位置，输出 $\Delta u^x_{i,R}$；
+4. y-face branch 使用 y-face center 构造邻域和相对位置，输出 $\Delta u^y_{i,U}$；
+5. P2G velocity loss 相对解析 staggered grid 速度计算。
 
 训练中的一次 G2P 监督：
 
 1. grid 速度使用解析 staggered grid 速度；
-2. grid density 使用 clean kernel density，不加噪声；
-3. 用 kernel G2P 得到 particle velocity baseline；
-4. attention 输出 particle velocity 残差；
-5. particle velocity loss 相对解析粒子速度计算。
+2. 用 kernel G2P 得到 particle velocity baseline；
+3. attention 输出 particle velocity residual；
+4. particle velocity loss 相对解析粒子速度计算。
+
+eval 使用串行路径：
+
+```text
+analytic grid velocity
+-> kernel G2P baseline
+-> G2P attention residual
+-> corrected particle velocity
+-> kernel P2G baseline
+-> x-face/y-face P2G attention residual
+-> corrected staggered grid velocity
+```
 
 最终训练目标为：
 
 $$
-L=L_p+L_u+L_\rho.
+L=L_p+L_u.
 $$
+
+---
 
 ## 8. 网络输入输出汇总
 
 | 模块 | 输入 | 输出 | 结构 |
 |---|---:|---:|---|
-| Particle Encoder | 5 | 16 | 5->32->32->16 |
-| Grid Encoder | 5 | 16 | 5->32->32->16 |
-| P2G Query | 16 | 2x8 | 每个 head 为 16->8 |
-| P2G Key | 18 | 2x8 | 每个 head 为 18->8 |
-| P2G Value | 18 | 2x8 | 每个 head 为 18->8 |
-| P2G Output Projection | 16 | 16 | 16->16 |
-| Grid Decoder | 32 | 3 | 32->32->32->3，输出 kernel P2G 残差 |
+| Particle Encoder | 4 | 16 | 4->32->32->16 |
+| Cell Grid Encoder | 4 | 16 | 4->32->32->16 |
+| XFace Encoder | 1 | 16 | 1->32->16，无 hidden residual |
+| YFace Encoder | 1 | 16 | 1->32->16，无 hidden residual |
+| P2G-X Query | 16 | 16 | single-head 16->16 |
+| P2G-X Key | 18 | 16 | single-head 18->16 |
+| P2G-X Value | 18 | 16 | single-head 18->16 |
+| P2G-X Output Projection | 16 | 16 | 16->16 |
+| XFace Decoder | 32 | 1 | 32->32->32->1，输出 x-face velocity residual |
+| P2G-Y Query | 16 | 16 | single-head 16->16 |
+| P2G-Y Key | 18 | 16 | single-head 18->16 |
+| P2G-Y Value | 18 | 16 | single-head 18->16 |
+| P2G-Y Output Projection | 16 | 16 | 16->16 |
+| YFace Decoder | 32 | 1 | 32->32->32->1，输出 y-face velocity residual |
 | G2P Query | 16 | 2x8 | 每个 head 为 16->8 |
 | G2P Key | 18 | 2x8 | 每个 head 为 18->8 |
 | G2P Value | 18 | 2x8 | 每个 head 为 18->8 |
 | G2P Output Projection | 16 | 16 | 16->16 |
-| Particle Decoder | 32 | 2 | 32->32->32->2，输出 kernel G2P 残差 |
-
----
+| Particle Decoder | 32 | 2 | 32->32->32->2，输出 particle velocity residual |

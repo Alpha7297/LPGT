@@ -14,19 +14,18 @@ ROOT=os.path.abspath(os.path.join(os.path.dirname(__file__),".."))
 if ROOT not in sys.path:
     sys.path.insert(0,ROOT)
 
-from random_points.generate import SET_COUNT,load_point_sets
-from model import model2,model3,model4,train
+from model import train
 
 
 DEVICE="cuda:0"
-OUTPUT_DIR=os.path.join(ROOT,"outputs","model","eval")
+OUTPUT_DIR=os.path.join(ROOT,"outputs","phase2","eval")
 RESULT_PATH=os.path.join(OUTPUT_DIR,"results.json")
 REPORT_PATH=os.path.join(OUTPUT_DIR,"report.md")
 EVAL_RESOLUTIONS=(40,44,48,52,56,60,64)
 VELOCITY_TYPES=("iid","ood")
 SAMPLES_PER_RESOLUTION=4
 SEED=20260708
-FIXED_KERNEL_NAME=model2.KERNEL_NAME
+FIXED_KERNEL_NAME="biweight"
 FIXED_KERNEL_RADIUS=train.KERNEL_RADIUS_H
 IID_LOW_RANGE=(1.0,4.0)
 IID_HIGH_RANGE=(5.0,16.0)
@@ -97,102 +96,49 @@ def sample_velocity_field(rng,velocity_type):
     return field
 
 
-def periodic_delta_np(value):
-    return value-np.rint(value)
-
-
-def kernel_g2p_numpy(points,face_u,face_v,grid_len,kernel_name,radius):
-    kernel=train.KERNELS[kernel_name]
-    particle_count=points.shape[0]
-    velocity=np.zeros((particle_count,2),dtype=np.float64)
-    point_h=points.astype(np.float64)*float(grid_len)
-    search=int(np.ceil(radius))
-    for component,face_values in ((0,face_u),(1,face_v)):
-        if component==0:
-            base_x=np.floor(point_h[:,0]).astype(np.int64)
-            base_y=np.floor(point_h[:,1]-0.5).astype(np.int64)
-        else:
-            base_x=np.floor(point_h[:,0]-0.5).astype(np.int64)
-            base_y=np.floor(point_h[:,1]).astype(np.int64)
-        numerator=np.zeros(particle_count,dtype=np.float64)
-        denominator=np.zeros(particle_count,dtype=np.float64)
-        for offset_y in range(-search,search+1):
-            gy=(base_y+offset_y)%grid_len
-            if component==0:
-                center_y=(gy.astype(np.float64)+0.5)/float(grid_len)
-            else:
-                center_y=gy.astype(np.float64)/float(grid_len)
-            dy=periodic_delta_np(center_y-points[:,1])*float(grid_len)
-            wy=kernel(dy,radius)
-            if not np.any(wy):
-                continue
-            for offset_x in range(-search,search+1):
-                gx=(base_x+offset_x)%grid_len
-                if component==0:
-                    center_x=gx.astype(np.float64)/float(grid_len)
-                else:
-                    center_x=(gx.astype(np.float64)+0.5)/float(grid_len)
-                dx=periodic_delta_np(center_x-points[:,0])*float(grid_len)
-                weight=kernel(dx,radius)*wy
-                valid=weight>0.0
-                if not np.any(valid):
-                    continue
-                face_id=gy[valid]*grid_len+gx[valid]
-                numerator[valid]+=weight[valid]*face_values[face_id]
-                denominator[valid]+=weight[valid]
-        valid=denominator>1.0e-12
-        velocity[valid,component]=numerator[valid]/denominator[valid]
-    return velocity.astype(np.float32)
-
-
 def create_eval_sample(rng,grid_len,velocity_type):
-    point_sets=load_point_sets(grid_len)
-    set_count=min(SET_COUNT,point_sets.shape[0])
-    set_id=int(rng.integers(0,set_count))
-    translation=rng.random(2).astype(np.float64)
-    points=np.mod(np.asarray(point_sets[set_id],dtype=np.float64)+translation,1.0).astype(np.float32)
-    particle_count=points.shape[0]
-    masses,mass_feature=train.uniform_masses(particle_count)
-    density=train.scatter_density(
-        points,masses,grid_len,FIXED_KERNEL_NAME,FIXED_KERNEL_RADIUS
+    sample=train.create_one_step_sample(
+        rng,grid_len=int(grid_len),kernel_choice=(FIXED_KERNEL_NAME,FIXED_KERNEL_RADIUS)
     )
     field=sample_velocity_field(rng,velocity_type)
-    particle_target=train.evaluate_velocity(field,points.astype(np.float64))
+    points=sample["points"]
     face_u,face_v=train.sample_staggered_faces(field,grid_len)
-    particle_velocity=kernel_g2p_numpy(
+    particle_target=train.evaluate_velocity(field,points.astype(np.float64))
+    particle_velocity0=train.kernel_g2p_numpy(
         points,face_u,face_v,grid_len,FIXED_KERNEL_NAME,FIXED_KERNEL_RADIUS
     )
-    grid_target=train.make_grid_target(face_u,face_v,density,grid_len)
-    p2g_neighbors,p2g_stats=train.build_p2g_neighbor_indices(
-        points,grid_len,FIXED_KERNEL_RADIUS,train.P2G_MAX_CONTEXT
+    p2g_face_u,p2g_face_v=train.kernel_p2g_numpy(
+        points,particle_target,grid_len,FIXED_KERNEL_NAME,FIXED_KERNEL_RADIUS
+    )
+    grid_target=train.make_grid_target(face_u,face_v,grid_len)
+    p2g_x_neighbors,p2g_x_stats=train.build_p2g_face_neighbor_indices(
+        points,grid_len,FIXED_KERNEL_RADIUS,train.P2G_MAX_CONTEXT,0
+    )
+    p2g_y_neighbors,p2g_y_stats=train.build_p2g_face_neighbor_indices(
+        points,grid_len,FIXED_KERNEL_RADIUS,train.P2G_MAX_CONTEXT,1
     )
     g2p_neighbors,g2p_stats=train.build_g2p_neighbor_indices(
         points,grid_len,FIXED_KERNEL_RADIUS,train.G2P_MAX_CONTEXT
     )
-    return {
-        "grid_len":grid_len,
-        "grid_count":grid_len*grid_len,
-        "particle_count":particle_count,
-        "set_id":set_id,
-        "translation":translation.astype(np.float32),
+    sample.update({
         "velocity_type":velocity_type,
         "kernel_name":FIXED_KERNEL_NAME,
         "kernel_radius":float(FIXED_KERNEL_RADIUS),
-        "points":points,
-        "masses":masses,
-        "mass_feature":mass_feature,
-        "particle_velocity":particle_velocity,
-        "particle_target":particle_target,
-        "face_u":face_u.reshape(-1,1),
-        "face_v":face_v.reshape(-1,1),
-        "density":density,
-        "density_target":density,
+        "particle_velocity_exact":particle_target,
+        "particle_velocity0":particle_velocity0,
+        "face_u":face_u,
+        "face_v":face_v,
+        "p2g_face_u":p2g_face_u,
+        "p2g_face_v":p2g_face_v,
         "grid_target":grid_target,
-        "p2g_neighbors":p2g_neighbors,
+        "p2g_x_neighbors":p2g_x_neighbors,
+        "p2g_y_neighbors":p2g_y_neighbors,
         "g2p_neighbors":g2p_neighbors,
-        "p2g_stats":p2g_stats,
+        "p2g_x_stats":p2g_x_stats,
+        "p2g_y_stats":p2g_y_stats,
         "g2p_stats":g2p_stats,
-    }
+    })
+    return sample
 
 
 def list_attention_checkpoints():
@@ -211,10 +157,6 @@ def list_attention_checkpoints():
     raise FileNotFoundError(f"Missing checkpoint under {train.CHECKPOINT_DIR}")
 
 
-def find_attention_checkpoint():
-    return list_attention_checkpoints()[-1][1]
-
-
 def load_attention_checkpoint(model,path):
     data=np.load(path)
     params=model.parameters()
@@ -230,114 +172,45 @@ def load_attention_checkpoint(model,path):
 
 
 def evaluate_attention(attention_model,sample,device):
-    grid_len=int(sample["grid_len"])
-    grid_count=int(sample["grid_count"])
-    particle_count=int(sample["particle_count"])
-    kernel_radius=float(sample["kernel_radius"])
-    kernel_kind=int(train.KERNEL_KIND_BY_NAME[sample["kernel_name"]])
-    particle_pos=wp.array(sample["points"],dtype=wp.vec2,device=device)
-    particle_mass=wp.array(sample["masses"],dtype=float,device=device)
-    particle_mass_feature=wp.array(sample["mass_feature"],dtype=float,device=device)
-    face_u=wp.array(
-        np.asarray(sample["face_u"],dtype=np.float32).reshape(-1),
-        dtype=float,
-        device=device,
-    )
-    face_v=wp.array(
-        np.asarray(sample["face_v"],dtype=np.float32).reshape(-1),
-        dtype=float,
-        device=device,
-    )
-    grid_density=wp.array(sample["density_target"],dtype=float,device=device)
-    g2p_neighbors=wp.array(sample["g2p_neighbors"],dtype=int,device=device)
-    p2g_neighbors=wp.array(sample["p2g_neighbors"],dtype=int,device=device)
-    face_u_matrix,face_v_matrix=train.faces_to_matrices(
-        face_u,face_v,grid_count,device
-    )
-    particle_velocity0=train.launch_kernel_g2p(
-        particle_pos,face_u,face_v,particle_count,grid_len,
-        kernel_radius,kernel_kind,device
-    )
-    pred_particle=attention_model.g2p_with_neighbors_matrix_velocity(
-        particle_pos,
-        particle_velocity0,
-        particle_mass_feature,
-        face_u_matrix,
-        face_v_matrix,
-        grid_density,
-        g2p_neighbors,
-        particle_count,
-        grid_count,
-        grid_len,
+    warp_sample=train.to_warp_one_step_sample(sample,device)
+    pred_particle=attention_model.g2p_with_neighbors(
+        warp_sample["particle_pos0"],
+        warp_sample["particle_velocity0"],
+        warp_sample["face_u0"],
+        warp_sample["face_v0"],
+        warp_sample["g2p_neighbors"],
+        warp_sample["particle_count"],
+        warp_sample["grid_count"],
+        warp_sample["grid_len"],
         train.G2P_MAX_CONTEXT,
     )
-    cell_table=train.ParticleCellTable(
-        device,particle_count,grid_count,grid_len
-    )
-    p2g_face_u,p2g_face_v=train.launch_kernel_p2g_faces(
-        particle_pos,
-        particle_mass,
+    pred_grid=attention_model.p2g_with_neighbors(
+        warp_sample["particle_pos0"],
         pred_particle,
-        cell_table,
-        grid_count,
-        grid_len,
-        kernel_radius,
-        kernel_kind,
-        device,
-    )
-    p2g_face_u_matrix,p2g_face_v_matrix=train.faces_to_matrices(
-        p2g_face_u,p2g_face_v,grid_count,device
-    )
-    pred_grid=attention_model.p2g_with_neighbors_matrix_velocity(
-        particle_pos,
-        pred_particle,
-        particle_mass_feature,
-        p2g_face_u_matrix,
-        p2g_face_v_matrix,
-        grid_density,
-        p2g_neighbors,
-        particle_count,
-        grid_count,
-        grid_len,
+        warp_sample["p2g_face_u0"],
+        warp_sample["p2g_face_v0"],
+        warp_sample["p2g_x_neighbors"],
+        warp_sample["p2g_y_neighbors"],
+        warp_sample["particle_count"],
+        warp_sample["grid_count"],
+        warp_sample["grid_len"],
         train.P2G_MAX_CONTEXT,
     )
     return pred_particle.numpy(),pred_grid.numpy()
 
 
-def evaluate_baseline(module,sample):
-    inputs=model2.to_warp_inputs(sample)
-    if module is model2:
-        pred_particle=module.g2p_warp(inputs)
-        pred_grid=module.p2g_warp(inputs,pred_particle)
-    elif module is model3:
-        pred_particle,affine=module.g2p_warp(inputs)
-        pred_grid=module.p2g_warp(inputs,pred_particle,affine)
-    elif module is model4:
-        pred_particle,affine,hessian=module.g2p_warp(inputs)
-        pred_grid=module.p2g_warp(inputs,pred_particle,affine,hessian)
-    else:
-        raise ValueError(f"Unknown baseline module {module}")
-    return pred_particle.numpy(),pred_grid.numpy()
-
-
 def compute_metrics(pred_particle,pred_grid,sample):
-    target_particle=np.asarray(sample.get("particle_target",sample["particle_velocity"]),dtype=np.float64)
+    target_particle=np.asarray(sample["particle_velocity_exact"],dtype=np.float64)
     target_grid=np.asarray(sample["grid_target"],dtype=np.float64)
-    masses=np.asarray(sample["masses"],dtype=np.float64)
     particle_error=np.asarray(pred_particle,dtype=np.float64)-target_particle
     grid_error=np.asarray(pred_grid,dtype=np.float64)-target_grid
-    particle_loss=float(
-        np.sum(masses*np.sum(particle_error*particle_error,axis=1))/np.sum(masses)
-    )
+    particle_loss=float(np.mean(np.sum(particle_error*particle_error,axis=1)))
     grid_velocity_loss=float(np.mean(grid_error[:,0]*grid_error[:,0]+grid_error[:,1]*grid_error[:,1]))
-    grid_density_loss=float(np.mean(grid_error[:,2]*grid_error[:,2]))
     return {
         "particle_loss":particle_loss,
         "grid_velocity_loss":grid_velocity_loss,
-        "grid_density_loss":grid_density_loss,
         "particle_rmse":math.sqrt(max(particle_loss,0.0)),
         "grid_velocity_rmse":math.sqrt(max(grid_velocity_loss,0.0)),
-        "grid_density_rmse":math.sqrt(max(grid_density_loss,0.0)),
         "total_loss":particle_loss+grid_velocity_loss,
     }
 
@@ -355,17 +228,14 @@ def aggregate_results(rows,include_checkpoint=False):
         groups.setdefault(key,[]).append(row)
     aggregates=[]
     metric_keys=(
-        "particle_loss","grid_velocity_loss","grid_density_loss",
-        "particle_rmse","grid_velocity_rmse","grid_density_rmse","total_loss"
+        "particle_loss","grid_velocity_loss",
+        "particle_rmse","grid_velocity_rmse","total_loss"
     )
     def sort_key(item):
         key=item[0]
         if include_checkpoint:
             checkpoint_epoch,velocity_type,grid_len,model_name=key
-            if checkpoint_epoch is None:
-                checkpoint_sort=-1
-            else:
-                checkpoint_sort=int(checkpoint_epoch)
+            checkpoint_sort=-1 if checkpoint_epoch is None else int(checkpoint_epoch)
             return (checkpoint_sort,velocity_type,int(grid_len),model_name)
         velocity_type,grid_len,model_name=key
         return (velocity_type,int(grid_len),model_name)
@@ -392,14 +262,12 @@ def aggregate_results(rows,include_checkpoint=False):
 def summarize_attention_checkpoints(rows):
     groups={}
     for row in rows:
-        if row["model"]!="model1_attention":
+        if row["model"]!="phase2_attention":
             continue
         key=row["checkpoint_epoch"]
         groups.setdefault(key,[]).append(row)
     summaries=[]
-    metric_keys=(
-        "particle_loss","grid_velocity_loss","grid_density_loss","total_loss"
-    )
+    metric_keys=("particle_loss","grid_velocity_loss","total_loss")
     for epoch,items in sorted(groups.items()):
         summary={
             "checkpoint_epoch":epoch,
@@ -426,29 +294,26 @@ def best_checkpoint(summaries,key="total_loss"):
 def write_report(report):
     os.makedirs(OUTPUT_DIR,exist_ok=True)
     lines=[
-        "# Model Evaluation",
+        "# Phase2 Model Evaluation",
         "",
         f"checkpoint_count: `{len(report['checkpoints'])}`",
-        f"density_kernel: `{FIXED_KERNEL_NAME}`,R/h={FIXED_KERNEL_RADIUS}",
-        "density_input: `clean kernel density`",
+        f"transfer_kernel: `{FIXED_KERNEL_NAME}`,R/h={FIXED_KERNEL_RADIUS}",
         "model_ctor: `train.create_model(...)`",
-        "attention_forward: `analytic grid -> kernel G2P baseline -> G2P attention -> kernel P2G baseline -> P2G attention`",
-        "residual: `G2P/P2G decoders output residuals on their immediate kernel baselines`",
-        "loss: `total=Lp+Lu`;Lrho is reported as density diagnostic",
+        "attention_forward: `analytic grid -> kernel G2P baseline -> G2P attention -> kernel P2G baseline -> x/y face P2G attention`",
+        "loss: `total=Lp+Lu`",
         f"resolutions: `{list(report['resolutions'])}`",
         f"velocity_types: `{list(report['velocity_types'])}`",
         f"samples_per_resolution: `{report['samples_per_resolution']}`",
         "",
         "## Attention Checkpoints",
         "",
-        "| epoch | Lp | Lu | Lrho_diag | total | iid_total | ood_total |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| epoch | Lp | Lu | total | iid_total | ood_total |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in report["checkpoint_summaries"]:
         lines.append(
             f"| {row['checkpoint_epoch']} | {row['particle_loss']:.6e} | "
-            f"{row['grid_velocity_loss']:.6e} | {row['grid_density_loss']:.6e} | "
-            f"{row['total_loss']:.6e} | "
+            f"{row['grid_velocity_loss']:.6e} | {row['total_loss']:.6e} | "
             f"{row.get('iid_total_loss',float('nan')):.6e} | "
             f"{row.get('ood_total_loss',float('nan')):.6e} |"
         )
@@ -464,8 +329,8 @@ def write_report(report):
         "",
         "## Aggregates",
         "",
-        "| checkpoint | velocity | N | model | Lp | Lu | Lrho_diag | total |",
-        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
+        "| checkpoint | velocity | N | model | Lp | Lu | total |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: |",
     ])
     for row in report["aggregates"]:
         checkpoint_label=row.get("checkpoint_epoch")
@@ -475,7 +340,7 @@ def write_report(report):
             f"| {checkpoint_label} | "
             f"{row['velocity_type']} | {row['grid_len']} | {row['model']} | "
             f"{row['particle_loss']:.6e} | {row['grid_velocity_loss']:.6e} | "
-            f"{row['grid_density_loss']:.6e} | {row['total_loss']:.6e} |"
+            f"{row['total_loss']:.6e} |"
         )
     with open(REPORT_PATH,"w",encoding="utf-8") as file:
         file.write("\n".join(lines))
@@ -497,11 +362,6 @@ def evaluate(
     else:
         checkpoint_items=[(None,checkpoint_path)]
     attention_model=train.create_model(device,np.random.default_rng(train.SEED+1))
-    baseline_items=(
-        ("model2_pic",model2),
-        ("model3_apic",model3),
-        ("model4_polypic_hessian",model4),
-    )
     samples=[]
     for velocity_type in velocity_types:
         for grid_len in resolutions:
@@ -511,21 +371,6 @@ def evaluate(
                 samples.append(sample)
     rows=[]
     start=time.perf_counter()
-    for model_name,module in baseline_items:
-        for sample in samples:
-            pred_particle,pred_grid=evaluate_baseline(module,sample)
-            metrics=compute_metrics(pred_particle,pred_grid,sample)
-            row={
-                "velocity_type":sample["velocity_type"],
-                "grid_len":int(sample["grid_len"]),
-                "sample_index":sample["sample_index"],
-                "set_id":sample["set_id"],
-                "model":model_name,
-                "p2g_neighbor_max":sample["p2g_stats"]["maximum"],
-                "g2p_neighbor_max":sample["g2p_stats"]["maximum"],
-            }
-            row.update(metrics)
-            rows.append(row)
     checkpoints=[]
     for expected_epoch,checkpoint_path in checkpoint_items:
         checkpoint_epoch=load_attention_checkpoint(attention_model,checkpoint_path)
@@ -536,9 +381,7 @@ def evaluate(
             "path":checkpoint_path,
         })
         for sample in samples:
-            pred_particle,pred_grid=evaluate_attention(
-                attention_model,sample,device
-            )
+            pred_particle,pred_grid=evaluate_attention(attention_model,sample,device)
             metrics=compute_metrics(pred_particle,pred_grid,sample)
             row={
                 "checkpoint_epoch":checkpoint_epoch,
@@ -547,28 +390,25 @@ def evaluate(
                 "grid_len":int(sample["grid_len"]),
                 "sample_index":sample["sample_index"],
                 "set_id":sample["set_id"],
-                "model":"model1_attention",
-                "p2g_neighbor_max":sample["p2g_stats"]["maximum"],
+                "model":"phase2_attention",
+                "p2g_x_neighbor_max":sample["p2g_x_stats"]["maximum"],
+                "p2g_y_neighbor_max":sample["p2g_y_stats"]["maximum"],
                 "g2p_neighbor_max":sample["g2p_stats"]["maximum"],
             }
             row.update(metrics)
             rows.append(row)
-        print(
-            f"eval checkpoint_epoch={checkpoint_epoch},"
-            f"samples={len(samples)}"
-        )
+        print(f"eval checkpoint_epoch={checkpoint_epoch},samples={len(samples)}")
     checkpoint_summaries=summarize_attention_checkpoints(rows)
     report={
         "checkpoints":checkpoints,
-        "density_kernel":FIXED_KERNEL_NAME,
-        "density_radius_h":FIXED_KERNEL_RADIUS,
-        "density_noise_std":0.0,
-        "attention_forward":"analytic_grid,kernel_g2p_baseline,g2p_attention,kernel_p2g_from_corrected_particles,p2g_attention",
-        "loss_definition":"total_loss=particle_loss+grid_velocity_loss;grid_density_loss is diagnostic",
+        "transfer_kernel":FIXED_KERNEL_NAME,
+        "kernel_radius_h":FIXED_KERNEL_RADIUS,
+        "attention_forward":"analytic_grid,kernel_g2p_baseline,g2p_attention,kernel_p2g_from_corrected_particles,p2g_x_y_attention",
+        "loss_definition":"total_loss=particle_loss+grid_velocity_loss",
         "resolutions":[int(item) for item in resolutions],
         "velocity_types":list(velocity_types),
         "samples_per_resolution":int(sample_count),
-        "models":["model1_attention"]+[item[0] for item in baseline_items],
+        "models":["phase2_attention"],
         "rows":rows,
         "aggregates":aggregate_results(rows,include_checkpoint=True),
         "checkpoint_summaries":checkpoint_summaries,

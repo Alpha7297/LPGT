@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Phase1 Network Architecture</title>
+  <style>
+    :root{
+      color-scheme:light;
+      --ink:#0f172a;
+      --muted:#475569;
+      --line:#cbd5e1;
+      --paper:#ffffff;
+      --bg:#f8fafc;
+      --accent:#0f766e;
+    }
+    *{box-sizing:border-box}
+    body{
+      margin:0;
+      background:var(--bg);
+      color:var(--ink);
+      font-family:Arial,Helvetica,sans-serif;
+    }
+    main{
+      max-width:1680px;
+      margin:0 auto;
+      padding:28px;
+    }
+    header{
+      display:flex;
+      align-items:flex-end;
+      justify-content:space-between;
+      gap:24px;
+      margin-bottom:18px;
+    }
+    h1{
+      margin:0;
+      font-size:28px;
+      line-height:1.2;
+      letter-spacing:0;
+    }
+    p{
+      margin:8px 0 0;
+      color:var(--muted);
+      font-size:15px;
+      line-height:1.45;
+    }
+    a{
+      color:var(--accent);
+      font-weight:700;
+      text-decoration:none;
+      border-bottom:1px solid currentColor;
+    }
+    figure{
+      margin:0;
+      padding:18px;
+      background:var(--paper);
+      border:1px solid var(--line);
+      border-radius:8px;
+      box-shadow:0 16px 44px rgba(15,23,42,0.08);
+    }
+    img{
+      display:block;
+      width:100%;
+      height:auto;
+    }
+    figcaption{
+      margin-top:12px;
+      color:var(--muted);
+      font-size:14px;
+      line-height:1.5;
+    }
+    .actions{
+      white-space:nowrap;
+      font-size:15px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Phase1 Network Architecture</h1>
+        <p>CVPR/ICML-style vector schematic for the archived cell-centered attention transfer model.</p>
+      </div>
+      <div class="actions"><a href="phase1_network_architecture.svg">Open SVG</a></div>
+    </header>
+    <figure>
+      <img src="phase1_network_architecture.svg" alt="Phase1 attention transfer architecture diagram">
+      <figcaption>
+        The figure separates G2P and P2G residual paths, shows encoder/attention/decoder dimensions, and marks the Phase1 P2G bottleneck plus the planned MAC-face split.
+      </figcaption>
+    </figure>
+  </main>
+</body>
+</html>
