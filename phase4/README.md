@@ -13,23 +13,23 @@ phase4/
   model/                         GreenVortex rollout 所需的最小模型代码
   checkpoints/model_latest.npz    Phase2 attention checkpoint,epoch 90000
   random_points/                  32x32 与 64x64 复现实验所需粒子点集
-  outputs/green_vortex/           smoke 与 100-step 结果
+  output/green_vortex/           smoke 与 100-step 结果
 ```
 
 两张对比图：
 
 ```text
-phase4/outputs/green_vortex/green_vortex_errors_32_2.png
-phase4/outputs/green_vortex/green_vortex_errors_64_100.png
+phase4/output/green_vortex/green_vortex_errors_32_2.png
+phase4/output/green_vortex/green_vortex_errors_64_100.png
 ```
 
 主要结果文件：
 
 ```text
-phase4/outputs/green_vortex/summary_64_100.csv
-phase4/outputs/green_vortex/report_64_100.md
-phase4/outputs/green_vortex/*_64_100.csv
-phase4/outputs/green_vortex/*_64_100.npz
+phase4/output/green_vortex/summary_64_100.csv
+phase4/output/green_vortex/report_64_100.md
+phase4/output/green_vortex/*_64_100.csv
+phase4/output/green_vortex/*_64_100.npz
 ```
 
 ## 实验设置

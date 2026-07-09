@@ -1,0 +1,5 @@
+method,velocity_l2,density_l2,amp_l2,residual,elapsed_seconds,csv_path,npz_path
+PIC,3.8967420305e-02,2.2195321886e-02,3.8732580065e-02,4.4437801840e-03,0.959013,phase4/outputs/green_vortex/PIC_32_2.csv,phase4/outputs/green_vortex/PIC_32_2.npz
+APIC,3.1860838923e-03,2.2222055508e-02,1.3053905912e-03,2.9101860671e-03,1.858873,phase4/outputs/green_vortex/APIC_32_2.csv,phase4/outputs/green_vortex/APIC_32_2.npz
+PolyPIC,3.2139061823e-03,2.2136539813e-02,1.2264133196e-03,2.9743553719e-03,7.659468,phase4/outputs/green_vortex/PolyPIC_32_2.csv,phase4/outputs/green_vortex/PolyPIC_32_2.npz
+attention,8.5802197929e-02,2.2603912256e-02,7.0961355163e-02,4.5037889909e-02,0.248246,phase4/outputs/green_vortex/attention_32_2.csv,phase4/outputs/green_vortex/attention_32_2.npz

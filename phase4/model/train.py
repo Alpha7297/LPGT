@@ -8,7 +8,7 @@ import numpy as np
 
 
 ROOT=os.path.abspath(os.path.join(os.path.dirname(__file__),".."))
-WARP_CACHE_DIR=os.path.join(ROOT,"outputs","warp_cache")
+WARP_CACHE_DIR=os.path.join(ROOT,"output","warp_cache")
 os.environ.setdefault("WARP_CACHE_PATH",WARP_CACHE_DIR)
 
 import warp as wp
@@ -26,7 +26,7 @@ from model.kernel import AttentionTransferModel
 
 
 DEVICE="cuda:0"
-OUTPUT_DIR=os.path.join(ROOT,"outputs","phase2")
+OUTPUT_DIR=os.path.join(ROOT,"output","phase2")
 CHECKPOINT_DIR=os.path.join(OUTPUT_DIR,"checkpoints")
 RESUME_CHECKPOINT=None
 TRAIN_RESOLUTIONS=(40,48,56,64,72)

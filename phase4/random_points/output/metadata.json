@@ -1,0 +1,350 @@
+{
+  "algorithm": "bounded_periodic_jittered_lattice_v2",
+  "domain": "[0,1)^2 periodic",
+  "grid_resolutions": [
+    32,
+    40,
+    44,
+    48,
+    52,
+    56,
+    60,
+    64,
+    72,
+    160,
+    200,
+    220,
+    240,
+    280,
+    320,
+    360
+  ],
+  "particles_per_cell": 4,
+  "set_count": 16,
+  "root_seed": 0,
+  "min_distance_ratio": 0.7,
+  "jitter_fraction": 0.149,
+  "configurations": [
+    {
+      "grid_resolution": 32,
+      "subgrid_resolution": 64,
+      "particles_per_cell": 4,
+      "point_count": 4096,
+      "set_count": 16,
+      "seed": 8668861027912758289,
+      "shape": [
+        16,
+        4096,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.015625,
+      "required_periodic_min_distance": 0.0109375,
+      "guaranteed_periodic_min_distance": 0.01096875,
+      "measured_periodic_min_distance": 0.011009818518314502,
+      "filename": "periodic_32x32x4.npy",
+      "sha256": "c6ebcf8773822cefe9ad638d10e13a017dca7952575bf76bd981c8b905a05a11"
+    },
+    {
+      "grid_resolution": 40,
+      "subgrid_resolution": 80,
+      "particles_per_cell": 4,
+      "point_count": 6400,
+      "set_count": 16,
+      "seed": 4881901421217228719,
+      "shape": [
+        16,
+        6400,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0125,
+      "required_periodic_min_distance": 0.008749999999999999,
+      "guaranteed_periodic_min_distance": 0.008775,
+      "measured_periodic_min_distance": 0.008791114383899044,
+      "filename": "periodic_40x40x4.npy",
+      "sha256": "033c3d2eed2053ead29bf2ba52ced5f2bf2dd3563b5291521ed8cd28de264ff6"
+    },
+    {
+      "grid_resolution": 44,
+      "subgrid_resolution": 88,
+      "particles_per_cell": 4,
+      "point_count": 7744,
+      "set_count": 16,
+      "seed": 16452687389592421897,
+      "shape": [
+        16,
+        7744,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.011363636363636364,
+      "required_periodic_min_distance": 0.007954545454545454,
+      "guaranteed_periodic_min_distance": 0.007977272727272727,
+      "measured_periodic_min_distance": 0.008008694695773899,
+      "filename": "periodic_44x44x4.npy",
+      "sha256": "6cef3ce556f6df6d517b08a1b235cf5b9c391238b7b8275ddb98f5d5bdfd4981"
+    },
+    {
+      "grid_resolution": 48,
+      "subgrid_resolution": 96,
+      "particles_per_cell": 4,
+      "point_count": 9216,
+      "set_count": 16,
+      "seed": 13238389300853459902,
+      "shape": [
+        16,
+        9216,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.010416666666666666,
+      "required_periodic_min_distance": 0.007291666666666666,
+      "guaranteed_periodic_min_distance": 0.0073124999999999996,
+      "measured_periodic_min_distance": 0.007329374615453506,
+      "filename": "periodic_48x48x4.npy",
+      "sha256": "8101cc67b3395fa52782bb1d142bcccac2b2f38d26b82e7bf3190a8bf2da0c19"
+    },
+    {
+      "grid_resolution": 52,
+      "subgrid_resolution": 104,
+      "particles_per_cell": 4,
+      "point_count": 10816,
+      "set_count": 16,
+      "seed": 16732062099500631801,
+      "shape": [
+        16,
+        10816,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.009615384615384616,
+      "required_periodic_min_distance": 0.00673076923076923,
+      "guaranteed_periodic_min_distance": 0.00675,
+      "measured_periodic_min_distance": 0.006763419018103053,
+      "filename": "periodic_52x52x4.npy",
+      "sha256": "efa02dc295f2452c93ec984eb366d178f12b4c0dee4d23561c68ed8c8e5025fe"
+    },
+    {
+      "grid_resolution": 56,
+      "subgrid_resolution": 112,
+      "particles_per_cell": 4,
+      "point_count": 12544,
+      "set_count": 16,
+      "seed": 14153166575370824094,
+      "shape": [
+        16,
+        12544,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.008928571428571428,
+      "required_periodic_min_distance": 0.0062499999999999995,
+      "guaranteed_periodic_min_distance": 0.006267857142857143,
+      "measured_periodic_min_distance": 0.0062783020778062314,
+      "filename": "periodic_56x56x4.npy",
+      "sha256": "3c4cbc3b6263938fdf70a0c1ef59a246f49e859e60e7b189cc192546aec0a219"
+    },
+    {
+      "grid_resolution": 60,
+      "subgrid_resolution": 120,
+      "particles_per_cell": 4,
+      "point_count": 14400,
+      "set_count": 16,
+      "seed": 675977917276771736,
+      "shape": [
+        16,
+        14400,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.008333333333333333,
+      "required_periodic_min_distance": 0.005833333333333333,
+      "guaranteed_periodic_min_distance": 0.005849999999999999,
+      "measured_periodic_min_distance": 0.00586631730620949,
+      "filename": "periodic_60x60x4.npy",
+      "sha256": "a6c4559fdcb361a466c78c094fdd34b8c5e040e112c63afa3fb5751e52df5e73"
+    },
+    {
+      "grid_resolution": 64,
+      "subgrid_resolution": 128,
+      "particles_per_cell": 4,
+      "point_count": 16384,
+      "set_count": 16,
+      "seed": 16247558764769518856,
+      "shape": [
+        16,
+        16384,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0078125,
+      "required_periodic_min_distance": 0.00546875,
+      "guaranteed_periodic_min_distance": 0.005484375,
+      "measured_periodic_min_distance": 0.00550701090846674,
+      "filename": "periodic_64x64x4.npy",
+      "sha256": "a3f681b2076ba34ead557dfc8c78b09e09ab6507f42c73ca9cda006813ebf078"
+    },
+    {
+      "grid_resolution": 72,
+      "subgrid_resolution": 144,
+      "particles_per_cell": 4,
+      "point_count": 20736,
+      "set_count": 16,
+      "seed": 10050352908806042439,
+      "shape": [
+        16,
+        20736,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.006944444444444444,
+      "required_periodic_min_distance": 0.004861111111111111,
+      "guaranteed_periodic_min_distance": 0.004875,
+      "measured_periodic_min_distance": 0.0048787180670829084,
+      "filename": "periodic_72x72x4.npy",
+      "sha256": "8922d10b8654d7918c09bb1c375581d7feff555f1ee0cf52a57026db7760b41a"
+    },
+    {
+      "grid_resolution": 160,
+      "subgrid_resolution": 320,
+      "particles_per_cell": 4,
+      "point_count": 102400,
+      "set_count": 16,
+      "seed": 17081680595297516073,
+      "shape": [
+        16,
+        102400,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.003125,
+      "required_periodic_min_distance": 0.0021874999999999998,
+      "guaranteed_periodic_min_distance": 0.00219375,
+      "measured_periodic_min_distance": 0.0021959463164899985,
+      "filename": "periodic_160x160x4.npy",
+      "sha256": "819672078eac5153b08919c07d810ce9801d1e5c4c4190030a8b27386152b1a0"
+    },
+    {
+      "grid_resolution": 200,
+      "subgrid_resolution": 400,
+      "particles_per_cell": 4,
+      "point_count": 160000,
+      "set_count": 16,
+      "seed": 1050069824542033033,
+      "shape": [
+        16,
+        160000,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0025,
+      "required_periodic_min_distance": 0.0017499999999999998,
+      "guaranteed_periodic_min_distance": 0.0017549999999999998,
+      "measured_periodic_min_distance": 0.0017564486197281833,
+      "filename": "periodic_200x200x4.npy",
+      "sha256": "afd867fe0efac97dc93390f989ef072718e637844b3e92f0efcb14a1542ce9da"
+    },
+    {
+      "grid_resolution": 220,
+      "subgrid_resolution": 440,
+      "particles_per_cell": 4,
+      "point_count": 193600,
+      "set_count": 16,
+      "seed": 15955056042715220471,
+      "shape": [
+        16,
+        193600,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0022727272727272726,
+      "required_periodic_min_distance": 0.0015909090909090907,
+      "guaranteed_periodic_min_distance": 0.0015954545454545453,
+      "measured_periodic_min_distance": 0.001596266248476589,
+      "filename": "periodic_220x220x4.npy",
+      "sha256": "1c7a80213d289b30d42a285b2c481dcd2be36501fca6b960c4f264fae8e9ced8"
+    },
+    {
+      "grid_resolution": 240,
+      "subgrid_resolution": 480,
+      "particles_per_cell": 4,
+      "point_count": 230400,
+      "set_count": 16,
+      "seed": 9247094174113649103,
+      "shape": [
+        16,
+        230400,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0020833333333333333,
+      "required_periodic_min_distance": 0.0014583333333333332,
+      "guaranteed_periodic_min_distance": 0.0014624999999999998,
+      "measured_periodic_min_distance": 0.0014633562586215134,
+      "filename": "periodic_240x240x4.npy",
+      "sha256": "cf9390e9978efc68fd485e40376d46b8ba9c7a5fc30cb62e5ef59ff9b5282b53"
+    },
+    {
+      "grid_resolution": 280,
+      "subgrid_resolution": 560,
+      "particles_per_cell": 4,
+      "point_count": 313600,
+      "set_count": 16,
+      "seed": 14763866368594594468,
+      "shape": [
+        16,
+        313600,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0017857142857142857,
+      "required_periodic_min_distance": 0.00125,
+      "guaranteed_periodic_min_distance": 0.0012535714285714285,
+      "measured_periodic_min_distance": 0.001254396911913488,
+      "filename": "periodic_280x280x4.npy",
+      "sha256": "e748361939d68e325ef6c075566908ba7a231db481de23730f0dec64a0a88534"
+    },
+    {
+      "grid_resolution": 320,
+      "subgrid_resolution": 640,
+      "particles_per_cell": 4,
+      "point_count": 409600,
+      "set_count": 16,
+      "seed": 1584558304403632180,
+      "shape": [
+        16,
+        409600,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.0015625,
+      "required_periodic_min_distance": 0.0010937499999999999,
+      "guaranteed_periodic_min_distance": 0.001096875,
+      "measured_periodic_min_distance": 0.0010977748468503244,
+      "filename": "periodic_320x320x4.npy",
+      "sha256": "671fdad2fd37753359b4423c6ade50901aa30342d65dd4a560adbda793cc002a"
+    },
+    {
+      "grid_resolution": 360,
+      "subgrid_resolution": 720,
+      "particles_per_cell": 4,
+      "point_count": 518400,
+      "set_count": 16,
+      "seed": 14694885414863646442,
+      "shape": [
+        16,
+        518400,
+        2
+      ],
+      "dtype": "float32",
+      "spacing": 0.001388888888888889,
+      "required_periodic_min_distance": 0.0009722222222222222,
+      "guaranteed_periodic_min_distance": 0.000975,
+      "measured_periodic_min_distance": 0.0009757921001257404,
+      "filename": "periodic_360x360x4.npy",
+      "sha256": "9121d2260f9957b6473e7d4d5c290de5b2ad5748756d90b8055fa04de2da15f1"
+    }
+  ],
+  "elapsed_seconds": 3.230089126999701
+}

@@ -6,9 +6,9 @@ import numpy as np
 
 
 ROOT=os.path.abspath(os.path.join(os.path.dirname(__file__),".."))
-WARP_CACHE_DIR=os.path.join(ROOT,"outputs","warp_cache")
-MPL_CACHE_DIR=os.path.join(ROOT,"outputs","matplotlib_cache")
-OUTPUT_DIR=os.path.join(ROOT,"outputs","green_vortex")
+WARP_CACHE_DIR=os.path.join(ROOT,"output","warp_cache")
+MPL_CACHE_DIR=os.path.join(ROOT,"output","matplotlib_cache")
+OUTPUT_DIR=os.path.join(ROOT,"output","green_vortex")
 os.environ.setdefault("WARP_CACHE_PATH",WARP_CACHE_DIR)
 os.environ.setdefault("MPLCONFIGDIR",MPL_CACHE_DIR)
 os.makedirs(WARP_CACHE_DIR,exist_ok=True)
